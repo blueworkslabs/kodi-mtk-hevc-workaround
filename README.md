@@ -13,9 +13,9 @@ All of these should hold:
 - You see brief back-and-forth jerks ("bounces") in HEVC video. They hit the same scenes, but not on every replay. Network buffering, refresh-rate switching and subtitles have been ruled out.
 - A Kodi debug log with the video component shows the decoder's output timestamps jumping about 125 ms forward, then rising in steps of about 16 ms that never appear among the timestamps queued to the decoder. See [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md). *(Note: on the tested Fire TV Stick 4K Max 2nd gen, debug logging writes on the calling thread and can itself stall playback during slow storage windows; keep debug logging off outside short diagnostic captures.)*
 
-It was found and tested on a **Fire TV Stick 4K Max (2nd gen)** with 23.976 fps HDR10 HEVC. Nothing else has been tested; see [Limits](#limits).
+It was found and tested on a **Fire TV Stick 4K Max (2nd gen)** with 23.976 fps HDR10 HEVC. Nothing else has been tested; see [Limits of patch 0001](#limits-of-patch-0001).
 
-## What it does
+## What patch 0001 does
 
 - Kodi records every timestamp it queues to the decoder.
 - If a frame comes out while earlier queued frames are still missing, Kodi holds that frame.
@@ -49,7 +49,7 @@ Then build the APK as described in [docs/BUILD.md](docs/BUILD.md), and read [doc
 
 There are no prebuilt APKs here. You build and sign your own.
 
-## Limits
+## Limits of patch 0001
 
 - **Coverage:** one device family, one decoder and 23.976 fps content only.
   - Other frame rates, other MediaTek devices and other Fire OS versions are untested.
@@ -71,11 +71,13 @@ There are no prebuilt APKs here. You build and sign your own.
 
 ## Why not prevent it instead?
 
+With `0002`, the default changes to gap prevention plus observation only: the reorder guard is **off**. Unlike `0001`, the gap rule also includes Dolby Vision streams decoded as `video/hevc` by the gated decoder; that content is untested.
+
 We now have a prevention patch **under test** in `patches/0002-*` ([docs/KEYFRAME-GAP.md](docs/KEYFRAME-GAP.md)). Re-reading the November comparison traces showed that on the test device (Fire TV Stick 4K Max 2nd gen, `OMX.MTK.VIDEO.DECODER.HEVC`, 23.976 fps HDR10 HEVC), the fault appeared only when Kodi queued a keyframe within about 20 ms of the preceding input — something Media3/ExoPlayer almost never did.
 
-In a 16-pass within-block randomized comparison of the same three-minute scene, holding keyframes back until 30 ms after the preceding input removed the timestamp signature (20 events across 8/8 passes without the rule vs 0 across 8/8 passes with it, exact one-sided p = 1/1296), without reordering frames, altering timestamps, or holding decoded outputs. Ordinary viewing on the test device so far has logged zero events across 133,787 decoded frames in two completed sessions (state of 6 December 2026).
+In a 16-pass within-block randomized comparison of the same three-minute scene, holding keyframes back until 30 ms after the preceding input removed the timestamp signature (20 events across 8/8 passes without the rule vs 0 across 8/8 passes with it, exact one-sided p = 1/1296), without reordering frames, altering timestamps, or holding decoded outputs. Ordinary viewing on the test device so far has logged zero events across 133,787 decoded frames in two completed sessions (logs collected 6 December 2026 at 13:55 UTC; aggregate session counters, not an independent per-frame recount; one session without an end summary excluded).
 
-This avoids the trigger on the tested setup; why the decoder misbehaves is still unknown, and open limits remain: keyframes can be held up to about 100 ms before feeding, audio sync has not been measured, the rule is off above 30 fps and at unknown frame rates, other devices (including the 1st-gen Fire TV variant in issue #29675) are untested, and the patch targets Kodi 21.3 only (not yet ported to Kodi master's async path). Details: [docs/FINDINGS.md](docs/FINDINGS.md#december-2026-what-sets-the-fault-off).
+This avoids the trigger on the tested setup; why the decoder misbehaves is still unknown, and open limits remain: normal-viewing holds reached 99 ms (about 240 ms in one debug pass; no hard 100 ms cap), audio sync has not been measured, the rule is off above 30 fps and at unknown frame rates, other devices (including the 1st-gen Fire TV variant in issue #29675) are untested, and the patch targets Kodi 21.3 only (not yet ported to Kodi master's async path). Details: [docs/FINDINGS.md](docs/FINDINGS.md#december-2026-what-sets-the-fault-off).
 
 ## License
 

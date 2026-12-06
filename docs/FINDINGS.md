@@ -76,7 +76,7 @@ At the end of the November work, the reorder workaround stayed the recommendatio
 
 ### The old traces, read again
 
-Gap = time from the previous `queueInputBuffer` to the keyframe's. An event = an output label that was never queued, within one frame before a keyframe.
+For this retrospective table, gap is the interval between consecutive input submissions at a keyframe. The 167 events are clusters of invented output labels mapped to the preceding frame interval of a keyframe; 3 of 278 invented labels did not map and are not represented in that association table. This is not a count of screen bounces.
 
 | | runs | keyframes | events | events at a gap of 30 ms or more |
 |---|---|---|---|---|
@@ -84,7 +84,7 @@ Gap = time from the previous `queueInputBuffer` to the keyframe's. An event = an
 | Media3, every arm | 37 | 2,220 | 0 | 0 of 2,198 keyframes |
 
 - The largest gap at any event was 18.8 ms. The rate peaks at 11–15 ms (7–10% of such keyframes) and is about 2% below 9 ms.
-- This explains the November results. Media3 made shallow stayed clean because its keyframes still came 31 ms or more behind (one exception in 540). Polling without waiting halved the share of closely queued keyframes, not the risk at each one. Queue depth is not the variable.
+- This explains the November results. Media3 made shallow stayed clean because its keyframes still came 31 ms or more behind (one exception in 540). Polling without waiting halved the share of closely queued keyframes, not the risk at each one. These comparisons support feeding timing as an explanation; they do not exclude every interaction with decoder queue depth.
 - These traces were explored after the fact, and events cluster within runs. They show an association, which the experiment below tested.
 
 ### The experiment
@@ -103,16 +103,16 @@ One change in a tracing build of Kodi 21.3: a keyframe offered less than 30 ms a
 
 ### The patch as tested since
 
-`patches/0002-*` carries that rule and a watch that counts every decoder event without correcting anything, so a miss stays visible.
+`patches/0002-*` carries that rule and a bounded timestamp watch that counts detected anomalies without correcting anything, so a miss stays visible.
 
-- **Device checks:** with the rule on, every completed pass logged zero events; with it off, the same build logged 6 and 8. Pause, seek, stop and resume worked in both settings.
-- **Viewing:** 133,787 decoded frames in two completed sessions of ordinary viewing, zero events, longest hold 99 ms; the viewer saw no bounce and heard no audio problem (state of 6 December 2026).
-- **A caution about debug logging:** two debug-level passes stalled and re-synced. Kodi writes each debug line to storage on the thread that logs it; when the stick's storage was slow, every line cost the video thread 33–50 ms and audio starved. The same slow windows appeared with the rule off. At normal logging these lines do not exist. Debug logs from this device can disturb the playback they describe.
+- **Device checks:** the completed gap-on captures logged zero timestamp events; the two gap-off controls logged 6 and 8. The original two stalled gap-on runs remain failed playback measurements; later clean follow-ups do not replace them. Pause, seek, stop and resume completed in both settings, although renderer-release errors and flush timeouts occurred in both.
+- **Viewing:** 133,787 decoded frames in two completed sessions of ordinary viewing, zero events, longest hold 99 ms; the user reported no bounce or audio problem. These are aggregate session counters from logs collected 6 December 2026 at 13:55 UTC, not an independent per-frame recount. One session without a closing summary is excluded.
+- **A caution about debug logging:** two debug-level passes stalled and re-synced. Kodi writes debug lines synchronously on the calling thread. The stalled runs had repeated 33–50 ms intervals around logging sites while measured decoder calls stayed fast, consistent with logging-related playback disturbance. Shorter slow windows also appeared with the rule off, without reproducing audio starvation. These logs do not directly measure storage-write latency or establish why those windows occurred. Debug logs can disturb the playback they describe; keep debug logging off for ordinary viewing.
 
 ### Limits
 
 - One device (Fire TV Stick 4K Max, 2nd gen), one firmware. The controlled runs used one 23.976 fps HDR10 HEVC title.
-- Timestamp evidence and one person's viewing. Audio sync was not measured. A keyframe can be fed up to about 100 ms later than Kodi would have fed it; no cost showed in drops or release timing.
+- Timestamp evidence and one person's viewing. Audio sync was not measured. Observed holds reached 99 ms in ordinary viewing, 103 ms in the randomized experiment, and about 240 ms in one later debug pass. There is no hard 100 ms cap: retry scheduling can extend the hold. These are not measurements of added end-to-end A/V delay. The randomized experiment had equal total renderer drops in both arms; that does not establish zero cost in general.
 - The rule is off above 30 fps and when the frame rate is unknown. Nothing was tested there.
 - 30 ms is the tested value; the traces put the edge near 20 ms. It was not tuned.
 - Kodi 21.3 only. Not ported to master.

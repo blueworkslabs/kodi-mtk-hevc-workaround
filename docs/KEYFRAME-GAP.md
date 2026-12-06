@@ -42,7 +42,7 @@ At normal (`INFO`) log level, no per-frame lines are written:
 
 ### Debug-only records and caution
 
-> **Caution about debug logging:** on the tested Fire TV Stick 4K Max (2nd gen), Kodi writes each debug log line to storage on the calling thread. During slow storage windows this stalled the video thread by 33–50 ms per line and starved audio, both with and without the gap rule. Leave Kodi debug logging **off** for normal viewing; the `INFO` lines and `mtkgap-playbacks.log` already record session counts, `gate_reason`, and holds.
+> **Caution about debug logging:** on the tested Fire TV Stick 4K Max (2nd gen), Kodi writes each debug log line to storage on the calling thread. Two gap-on debug passes stalled and re-synced, with repeated 33–50 ms intervals around logging sites. Shorter slow intervals also appeared with the rule off, without audio starvation in those controls. This is consistent with logging-related disturbance, not a direct measurement of storage-write latency. Leave Kodi debug logging **off** for normal viewing; the `INFO` lines and `mtkgap-playbacks.log` already record session counts, `gate_reason`, and holds.
 
 When Kodi debug logging is enabled specifically for short verification captures, `mtk_gap_dbg` (`ep`, `q`, `kf_cancel`, `qfail`, `out`, `out_invalid`) records every queued input, cancelled hold, and raw pre-guard output. `tests/recount_gap1_debug.py` independently recounts keyframe entry gaps (`enter_ns - prev_ret_ns`), hold durations (`enter_ns - first_defer_ns`), and output classifications using both the bounded 512-entry online ledger and an unbounded full-history-per-epoch ledger:
 
