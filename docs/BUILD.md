@@ -19,7 +19,10 @@ These are the versions Kodi 21.3 documents.
 ## Steps
 
 ```sh
+# 0001 only (reorder workaround, default):
 scripts/prepare-source.sh $HOME/kodi-21.3-mtk
+# or 0001 + 0002 (keyframe-gap prevention patch, under test):
+# scripts/prepare-source.sh --with-gap $HOME/kodi-21.3-mtk
 cd $HOME/kodi-21.3-mtk
 
 # signing key: your own, kept private and reused for every update (see INSTALL.md)

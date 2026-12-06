@@ -1,0 +1,1758 @@
+From: blueworkslabs <192414887+blueworkslabs@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 12:00:00 +0000
+Subject: [PATCH 2/2] MediaCodec: hold MediaTek HEVC keyframes for a 30 ms gap (under test)
+
+Unofficial prevention patch under test, not part of Kodi. Applies on top
+of patches/0001-*.patch.
+
+On the test device (Fire TV Stick 4K Max, 2nd gen,
+OMX.MTK.VIDEO.DECODER.HEVC, 23.976 fps HDR10 HEVC), the pre-keyframe
+output-reordering fault appears only when a keyframe is queued within
+about 20 ms of the preceding input. This patch avoids the trigger by
+deferring keyframe submission non-blockingly in AddData() (before
+CBitstreamConverter::Convert()) until 30 ms have elapsed since the
+previous successful picture queueInputBuffer() return.
+
+Default behaviour as tested (config A):
+- gap_us=30000, guard=watch (observes raw pre-guard outputs and logs
+  decoder events without correcting them, so any miss stays visible).
+- Active for Surface rendering, mime video/hevc, decoder starting with
+  OMX.MTK.VIDEO.DECODER.HEVC, and exact rational frame rate <= 30 fps.
+- Rule disabled above 30 fps and when the frame rate is unknown; watch
+  remains active for MTK HEVC surface sessions.
+- Configurable via special://profile/mtkgap.conf (gap_us=0 +
+  guard=correct restores the 0001 reorder guard unchanged).
+- Writes session_start/session_end summaries to
+  special://profile/mtkgap-playbacks.log with 1 MiB rotation.
+- Emits debug-only mtk_gap_dbg records when Kodi debug logging is on.
+---
+ .../VideoPlayer/DVDCodecs/Video/CMakeLists.txt     |    2 +
+ .../Video/DVDVideoCodecAndroidMediaCodec.cpp       |  190 +++-
+ .../Video/DVDVideoCodecAndroidMediaCodec.h         |    6 +
+ .../DVDCodecs/Video/MediaCodecKeyframeGap.cpp      | 1084 ++++++++++++++++++++
+ .../DVDCodecs/Video/MediaCodecKeyframeGap.h        |  307 ++++++
+ xbmc/utils/BitstreamConverter.h                    |    4 +
+ 6 files changed, 1580 insertions(+), 13 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt b/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt
+index a0f38bf..f57ecf0 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt
+@@ -33,8 +33,10 @@ endif()
+ 
+ if(CORE_SYSTEM_NAME STREQUAL android)
+   list(APPEND SOURCES DVDVideoCodecAndroidMediaCodec.cpp
++                      MediaCodecKeyframeGap.cpp
+                       MediaCodecOutputReorder.cpp)
+   list(APPEND HEADERS DVDVideoCodecAndroidMediaCodec.h
++                      MediaCodecKeyframeGap.h
+                       MediaCodecOutputReorder.h)
+ endif()
+ 
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAndroidMediaCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAndroidMediaCodec.cpp
+index afb9dc3..ddca7c9 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAndroidMediaCodec.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAndroidMediaCodec.cpp
+@@ -16,6 +16,7 @@
+ 
+ #include "DVDCodecs/DVDFactoryCodec.h"
+ #include "ServiceBroker.h"
++#include "filesystem/SpecialProtocol.h"
+ #include "cores/VideoPlayer/Buffers/VideoBuffer.h"
+ #include "cores/VideoPlayer/Interface/DemuxCrypto.h"
+ #include "cores/VideoPlayer/Interface/TimingConstants.h"
+@@ -933,17 +934,45 @@ bool CDVDVideoCodecAndroidMediaCodec::Open(CDVDStreamInfo &hints, CDVDCodecOptio
+     m_invalidPTSValue = 0;
+ 
+   // m_formatname carries the "(S)" suffix by now, so look at the mime type
++  m_keyframeGap.reset();
+   m_outputReorder.reset();
+-  if (m_render_surface && m_mime == "video/hevc" &&
+-      StringUtils::StartsWith(m_codecname, "OMX.MTK.VIDEO.DECODER.HEVC"))
++  m_gapSummaryWriteFailed = false;
+   {
+-    if (m_hints.hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION)
+-      CLog::Log(LOGINFO, "CDVDVideoCodecAndroidMediaCodec::Open keyframe output reorder off for "
+-                         "Dolby Vision");
+-    else
++    const bool isDolbyVision = (m_hints.hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION);
++    const std::string confPath = CSpecialProtocol::TranslatePath("special://profile/mtkgap.conf");
++    const CMediaCodecKeyframeGap::Options gapOpt = CMediaCodecKeyframeGap::LoadOptions(confPath);
++
++    m_keyframeGap = std::make_unique<CMediaCodecKeyframeGap>();
++    m_keyframeGap->Configure(gapOpt, m_codecname, m_mime, m_render_surface, m_hints.fpsrate,
++                             m_hints.fpsscale, isDolbyVision, m_hints.width, m_hints.height);
++    m_gapStartUtc = CMediaCodecKeyframeGap::NowUtcIso();
++    m_gapStartMonoNs = CMediaCodecKeyframeGap::NowMonoNs();
++    m_gapProfileLogPath =
++        CSpecialProtocol::TranslatePath("special://profile/mtkgap-playbacks.log");
++
++    CLog::Log(LOGINFO, "CDVDVideoCodecAndroidMediaCodec::Open {}", m_keyframeGap->FormatOpenLine());
++    if (CServiceBroker::GetLogging().IsLogLevelLogged(LOGDEBUG))
++      CLog::Log(LOGDEBUG, "CDVDVideoCodecAndroidMediaCodec: {}",
++                m_keyframeGap->FormatDebugEpochLine("open"));
++
++    if (!CMediaCodecKeyframeGap::AppendPlaybackSummary(
++            m_gapProfileLogPath, m_keyframeGap->FormatSessionStartLine(m_gapStartUtc)))
+     {
+-      m_outputReorder = std::make_unique<CMediaCodecOutputReorder>();
+-      CLog::Log(LOGINFO, "CDVDVideoCodecAndroidMediaCodec::Open keyframe output reorder enabled");
++      m_gapSummaryWriteFailed = true;
++      CLog::Log(LOGERROR, "CDVDVideoCodecAndroidMediaCodec::Open mtk_gap summary_write_failed path={}",
++                m_gapProfileLogPath);
++    }
++
++    if (m_keyframeGap->IsWatchActive() && gapOpt.guard == CMediaCodecKeyframeGap::GuardMode::CORRECT)
++    {
++      if (isDolbyVision)
++        CLog::Log(LOGINFO, "CDVDVideoCodecAndroidMediaCodec::Open keyframe output reorder off for "
++                           "Dolby Vision");
++      else
++      {
++        m_outputReorder = std::make_unique<CMediaCodecOutputReorder>();
++        CLog::Log(LOGINFO, "CDVDVideoCodecAndroidMediaCodec::Open keyframe output reorder enabled");
++      }
+     }
+   }
+ 
+@@ -993,6 +1022,34 @@ void CDVDVideoCodecAndroidMediaCodec::Dispose()
+ 
+   DiscardReorderPicture();
+ 
++  if (m_keyframeGap)
++  {
++    const int64_t dtsShiftUs =
++        (m_dtsShift != DVD_NOPTS_VALUE) ? static_cast<int64_t>(m_dtsShift) : 0;
++    CMediaCodecKeyframeGap::HoldCancelDebugRecord cancelRec;
++    if (const auto ev = m_keyframeGap->Finish(CMediaCodecKeyframeGap::NowMonoNs(), &cancelRec))
++      CLog::Log(LOGINFO, "CDVDVideoCodecAndroidMediaCodec: {}",
++                m_keyframeGap->FormatEventLine(*ev, dtsShiftUs));
++    if (cancelRec.active && CServiceBroker::GetLogging().IsLogLevelLogged(LOGDEBUG))
++      CLog::Log(LOGDEBUG, "CDVDVideoCodecAndroidMediaCodec: {}",
++                m_keyframeGap->FormatDebugHoldCancelLine(cancelRec));
++    const std::string utcEnd = CMediaCodecKeyframeGap::NowUtcIso();
++    const int64_t durSec =
++        (CMediaCodecKeyframeGap::NowMonoNs() - m_gapStartMonoNs) / 1000000000LL;
++    const std::string summary = m_keyframeGap->FormatSessionEndLine(
++        m_gapStartUtc, utcEnd, durSec, m_gapSummaryWriteFailed);
++    if (!CMediaCodecKeyframeGap::AppendPlaybackSummary(m_gapProfileLogPath, summary))
++    {
++      m_gapSummaryWriteFailed = true;
++      CLog::Log(LOGERROR,
++                "CDVDVideoCodecAndroidMediaCodec::Dispose mtk_gap summary_write_failed path={}",
++                m_gapProfileLogPath);
++    }
++    CLog::Log(LOGINFO, "CDVDVideoCodecAndroidMediaCodec::Dispose {}",
++              m_keyframeGap->FormatDisposeLine(m_gapSummaryWriteFailed));
++    m_keyframeGap.reset();
++  }
++
+   // invalidate any inflight outputbuffers
+   FlushInternal();
+ 
+@@ -1064,6 +1121,29 @@ bool CDVDVideoCodecAndroidMediaCodec::AddData(const DemuxPacket &packet)
+         return false;
+       }
+ 
++      CMediaCodecKeyframeGap::PacketNalInfo packetNal;
++      const bool gapWatchActive = (m_keyframeGap && m_keyframeGap->IsWatchActive());
++      if (gapWatchActive && pData && iSize > 0)
++      {
++        const CMediaCodecKeyframeGap::CodecKind gapCodec =
++            m_hints.codec == AV_CODEC_ID_HEVC   ? CMediaCodecKeyframeGap::CodecKind::HEVC
++            : m_hints.codec == AV_CODEC_ID_H264 ? CMediaCodecKeyframeGap::CodecKind::AVC
++                                                : CMediaCodecKeyframeGap::CodecKind::OTHER;
++        packetNal = CMediaCodecKeyframeGap::InspectPacketNal(
++            gapCodec, pData, iSize, m_bitstream ? m_bitstream->GetNalLengthSize() : 0);
++        if (m_state == MEDIACODEC_STATE_RUNNING)
++        {
++          CMediaCodecKeyframeGap::HoldCancelDebugRecord cancelRec;
++          const bool shouldHold = m_keyframeGap->ShouldHoldKeyframe(
++              packetNal.isKeyframe, CMediaCodecKeyframeGap::NowMonoNs(), &cancelRec);
++          if (cancelRec.active && CServiceBroker::GetLogging().IsLogLevelLogged(LOGDEBUG))
++            CLog::Log(LOGDEBUG, "CDVDVideoCodecAndroidMediaCodec: {}",
++                      m_keyframeGap->FormatDebugHoldCancelLine(cancelRec));
++          if (shouldHold)
++            return false;
++        }
++      }
++
+       if (m_mpeg2_sequence && CBitstreamConverter::mpeg2_sequence_header(pData, iSize, m_mpeg2_sequence))
+       {
+         m_hints.fpsrate = m_mpeg2_sequence->fps_rate;
+@@ -1193,6 +1273,7 @@ bool CDVDVideoCodecAndroidMediaCodec::AddData(const DemuxPacket &packet)
+       int flags = 0;
+       int offset = 0;
+ 
++      const int64_t queueEnterNs = gapWatchActive ? CMediaCodecKeyframeGap::NowMonoNs() : 0;
+       if (!cryptoInfo)
+         m_codec->queueInputBuffer(m_indexInputBuffer, offset, iSize, presentationTimeUs, flags);
+       else
+@@ -1203,16 +1284,52 @@ bool CDVDVideoCodecAndroidMediaCodec::AddData(const DemuxPacket &packet)
+       }
+       if (xbmc_jnienv()->ExceptionCheck())
+       {
++        if (gapWatchActive)
++        {
++          CMediaCodecKeyframeGap::HoldCancelDebugRecord cancelRec;
++          m_keyframeGap->OnPictureInputFailed(CMediaCodecKeyframeGap::NowMonoNs(), &cancelRec);
++          if (CServiceBroker::GetLogging().IsLogLevelLogged(LOGDEBUG))
++          {
++            if (cancelRec.active)
++              CLog::Log(LOGDEBUG, "CDVDVideoCodecAndroidMediaCodec: {}",
++                        m_keyframeGap->FormatDebugHoldCancelLine(cancelRec));
++            CLog::Log(LOGDEBUG, "CDVDVideoCodecAndroidMediaCodec: {}",
++                      m_keyframeGap->FormatDebugQueueFailLine(presentationTimeUs,
++                                                              packetNal.isKeyframe));
++          }
++        }
+         xbmc_jnienv()->ExceptionDescribe();
+         xbmc_jnienv()->ExceptionClear();
+         CLog::Log(LOGERROR, "CDVDVideoCodecAndroidMediaCodec::AddData error");
+       }
+-      else if (m_outputReorder)
++      else
+       {
+-        if (pts != DVD_NOPTS_VALUE)
+-          m_outputReorder->AddInput(presentationTimeUs);
+-        else
+-          m_outputReorder->Disable();
++        if (gapWatchActive)
++        {
++          const bool isPictureInput =
++              iSize > 0 && packetNal.hasVcl &&
++              (flags & (CJNIMediaCodec::BUFFER_FLAG_END_OF_STREAM |
++                        CJNIMediaCodec::BUFFER_FLAG_CODEC_CONFIG)) == 0;
++          if (isPictureInput)
++          {
++            const bool hasValidPts =
++                (pts != DVD_NOPTS_VALUE) ||
++                ((m_invalidPTSValue < 0 || m_useDTSforPTS) && dts != DVD_NOPTS_VALUE);
++            const auto qRec = m_keyframeGap->OnPictureInputQueued(
++                queueEnterNs, CMediaCodecKeyframeGap::NowMonoNs(), presentationTimeUs, hasValidPts,
++                packetNal.isKeyframe, packetNal.keyframeNalType);
++            if (qRec.active && CServiceBroker::GetLogging().IsLogLevelLogged(LOGDEBUG))
++              CLog::Log(LOGDEBUG, "CDVDVideoCodecAndroidMediaCodec: {}",
++                        m_keyframeGap->FormatDebugQueueLine(qRec));
++          }
++        }
++        if (m_outputReorder)
++        {
++          if (pts != DVD_NOPTS_VALUE)
++            m_outputReorder->AddInput(presentationTimeUs);
++          else
++            m_outputReorder->Disable();
++        }
+       }
+       m_indexInputBuffer = -1;
+     }
+@@ -1231,6 +1348,23 @@ void CDVDVideoCodecAndroidMediaCodec::Reset()
+   {
+     // a held picture's output buffer must go back before the flush invalidates its index
+     DiscardReorderPicture();
++    if (m_keyframeGap)
++    {
++      const int64_t dtsShiftUs =
++          (m_dtsShift != DVD_NOPTS_VALUE) ? static_cast<int64_t>(m_dtsShift) : 0;
++      CMediaCodecKeyframeGap::HoldCancelDebugRecord cancelRec;
++      if (const auto ev = m_keyframeGap->Reset(CMediaCodecKeyframeGap::NowMonoNs(), &cancelRec))
++        CLog::Log(LOGINFO, "CDVDVideoCodecAndroidMediaCodec: {}",
++                  m_keyframeGap->FormatEventLine(*ev, dtsShiftUs));
++      if (CServiceBroker::GetLogging().IsLogLevelLogged(LOGDEBUG))
++      {
++        if (cancelRec.active)
++          CLog::Log(LOGDEBUG, "CDVDVideoCodecAndroidMediaCodec: {}",
++                    m_keyframeGap->FormatDebugHoldCancelLine(cancelRec));
++        CLog::Log(LOGDEBUG, "CDVDVideoCodecAndroidMediaCodec: {}",
++                  m_keyframeGap->FormatDebugEpochLine("reset"));
++      }
++    }
+ 
+     // now we can flush the actual MediaCodec object
+     CLog::Log(LOGDEBUG, "CDVDVideoCodecAndroidMediaCodec::Reset Current state ({})", m_state);
+@@ -1286,6 +1420,13 @@ bool CDVDVideoCodecAndroidMediaCodec::Reconfigure(CDVDStreamInfo &hints)
+   {
+     CLog::Log(LOGDEBUG, "CDVDVideoCodecAndroidMediaCodec::Reconfigure: true");
+     m_hints = hints;
++    if (m_keyframeGap)
++    {
++      m_keyframeGap->UpdateStreamInfo(m_hints.fpsrate, m_hints.fpsscale, m_hints.width,
++                                      m_hints.height);
++      CLog::Log(LOGINFO, "CDVDVideoCodecAndroidMediaCodec::Reconfigure {}",
++                m_keyframeGap->FormatReconfigureLine());
++    }
+     return true;
+   }
+   CLog::Log(LOGDEBUG, "CDVDVideoCodecAndroidMediaCodec::Reconfigure: false");
+@@ -1820,6 +1961,29 @@ int CDVDVideoCodecAndroidMediaCodec::GetOutputPicture(void)
+   {
+     int64_t pts = bufferInfo.presentationTimeUs();
+     m_outputPtsUs = pts;
++    if (m_keyframeGap && m_keyframeGap->IsWatchActive() &&
++        !(bufferInfo.flags() & CJNIMediaCodec::BUFFER_FLAG_END_OF_STREAM))
++    {
++      if (pts != AV_NOPTS_VALUE)
++      {
++        const int64_t dtsShiftUs =
++            (m_dtsShift != DVD_NOPTS_VALUE) ? static_cast<int64_t>(m_dtsShift) : 0;
++        const auto outRes = m_keyframeGap->OnPictureOutput(pts);
++        if (outRes.dbg.active && CServiceBroker::GetLogging().IsLogLevelLogged(LOGDEBUG))
++          CLog::Log(LOGDEBUG, "CDVDVideoCodecAndroidMediaCodec: {}",
++                    m_keyframeGap->FormatDebugOutputLine(outRes.dbg));
++        if (outRes.closedEvent)
++          CLog::Log(LOGINFO, "CDVDVideoCodecAndroidMediaCodec: {}",
++                    m_keyframeGap->FormatEventLine(*outRes.closedEvent, dtsShiftUs));
++      }
++      else
++      {
++        m_keyframeGap->OnInvalidOutputPts();
++        if (CServiceBroker::GetLogging().IsLogLevelLogged(LOGDEBUG))
++          CLog::Log(LOGDEBUG, "CDVDVideoCodecAndroidMediaCodec: {}",
++                    m_keyframeGap->FormatDebugOutputInvalidLine());
++      }
++    }
+     m_videobuffer.dts = DVD_NOPTS_VALUE;
+     m_videobuffer.pts = DVD_NOPTS_VALUE;
+     if (pts != AV_NOPTS_VALUE)
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAndroidMediaCodec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAndroidMediaCodec.h
+index 8e660f7..e20a777 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAndroidMediaCodec.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAndroidMediaCodec.h
+@@ -10,6 +10,7 @@
+ 
+ #include "DVDStreamInfo.h"
+ #include "DVDVideoCodec.h"
++#include "MediaCodecKeyframeGap.h"
+ #include "MediaCodecOutputReorder.h"
+ #include "cores/VideoPlayer/Buffers/VideoBuffer.h"
+ #include "threads/SingleLock.h"
+@@ -190,6 +191,11 @@ protected:
+ 
+   // Puts back in order the pictures some MediaTek HEVC decoders emit out of order before a
+   // keyframe, see CMediaCodecOutputReorder. Only set for those decoders.
++  std::unique_ptr<CMediaCodecKeyframeGap> m_keyframeGap;
++  std::string m_gapStartUtc;
++  int64_t m_gapStartMonoNs = 0;
++  std::string m_gapProfileLogPath;
++  bool m_gapSummaryWriteFailed = false;
+   std::unique_ptr<CMediaCodecOutputReorder> m_outputReorder;
+   VideoPicture m_reorderPicture; // held back, or waiting for its turn when m_reorderPictureReady
+   bool m_reorderPictureReady = false;
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/MediaCodecKeyframeGap.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/MediaCodecKeyframeGap.cpp
+new file mode 100644
+index 0000000..9bce60f
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/MediaCodecKeyframeGap.cpp
+@@ -0,0 +1,1084 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "MediaCodecKeyframeGap.h"
++
++#include <algorithm>
++#include <atomic>
++#include <cctype>
++#include <cstdio>
++#include <cstdlib>
++#include <ctime>
++#include <limits>
++#include <sstream>
++#include <sys/stat.h>
++#include <unistd.h>
++
++namespace
++{
++std::string Trim(const std::string& s)
++{
++  size_t b = 0;
++  while (b < s.size() && std::isspace(static_cast<unsigned char>(s[b])))
++    ++b;
++  size_t e = s.size();
++  while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1])))
++    --e;
++  return s.substr(b, e - b);
++}
++
++std::string ToLower(std::string s)
++{
++  for (char& c : s)
++    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
++  return s;
++}
++
++std::string FormatMs(int64_t ns)
++{
++  if (ns < 0)
++    return "n/a";
++  char buf[80];
++  std::snprintf(buf, sizeof(buf), "%.2f", static_cast<double>(ns) / 1e6);
++  return std::string(buf);
++}
++
++std::string FormatPtsSec(int64_t ptsUs, int64_t dtsShiftUs)
++{
++  const int64_t dispUs = ptsUs - dtsShiftUs;
++  char buf[48];
++  std::snprintf(buf, sizeof(buf), "%.3fs", static_cast<double>(dispUs) / 1e6);
++  return std::string(buf);
++}
++
++std::string NowUtcCompact()
++{
++  const std::time_t now = std::time(nullptr);
++  std::tm utc{};
++  gmtime_r(&now, &utc);
++  char buf[80];
++  std::snprintf(buf, sizeof(buf), "%04d%02d%02dT%02d%02d%02dZ", utc.tm_year + 1900,
++                utc.tm_mon + 1, utc.tm_mday, utc.tm_hour, utc.tm_min, utc.tm_sec);
++  return std::string(buf);
++}
++
++void ClassifySingleNal(CMediaCodecKeyframeGap::CodecKind codec,
++                       uint8_t firstByte,
++                       CMediaCodecKeyframeGap::PacketNalInfo& info)
++{
++  if (codec == CMediaCodecKeyframeGap::CodecKind::HEVC)
++  {
++    const uint8_t nalType = (firstByte >> 1) & 0x3F;
++    if (nalType <= 31)
++      info.hasVcl = true;
++    // HEVC IRAP NAL unit types: BLA (16..18), IDR (19..20), CRA (21)
++    if (nalType >= 16 && nalType <= 21)
++    {
++      info.isKeyframe = true;
++      if (info.keyframeNalType == 0)
++        info.keyframeNalType = nalType;
++    }
++  }
++  else if (codec == CMediaCodecKeyframeGap::CodecKind::AVC)
++  {
++    const uint8_t nalType = firstByte & 0x1F;
++    if (nalType >= 1 && nalType <= 5)
++      info.hasVcl = true;
++    if (nalType == 5)
++    {
++      info.isKeyframe = true;
++      if (info.keyframeNalType == 0)
++        info.keyframeNalType = nalType;
++    }
++  }
++}
++
++void ScanAnnexBNals(CMediaCodecKeyframeGap::CodecKind codec,
++                    const uint8_t* data,
++                    size_t size,
++                    CMediaCodecKeyframeGap::PacketNalInfo& info)
++{
++  size_t i = 0;
++  while (i + 3 < size)
++  {
++    size_t scLen = 0;
++    if (data[i] == 0 && data[i + 1] == 0)
++    {
++      if (data[i + 2] == 1)
++        scLen = 3;
++      else if (i + 4 < size && data[i + 2] == 0 && data[i + 3] == 1)
++        scLen = 4;
++    }
++    if (scLen > 0)
++    {
++      const size_t nalPos = i + scLen;
++      if (nalPos < size)
++        ClassifySingleNal(codec, data[nalPos], info);
++      i = nalPos + 1;
++    }
++    else
++    {
++      ++i;
++    }
++  }
++}
++} // namespace
++
++bool CMediaCodecKeyframeGap::StartsWith(const std::string& s, const char* prefix)
++{
++  size_t i = 0;
++  while (prefix[i] != '\0')
++  {
++    if (i >= s.size() || s[i] != prefix[i])
++      return false;
++    ++i;
++  }
++  return true;
++}
++
++std::string CMediaCodecKeyframeGap::SanitizeToken(const std::string& s)
++{
++  if (s.empty())
++    return "none";
++  std::string out;
++  out.reserve(s.size());
++  for (char c : s)
++  {
++    if (std::isspace(static_cast<unsigned char>(c)))
++      out.push_back('_');
++    else
++      out.push_back(c);
++  }
++  return out;
++}
++
++bool CMediaCodecKeyframeGap::IsRateAtMost30Fps(int fpsRate, int fpsScale)
++{
++  if (fpsRate <= 0 || fpsScale <= 0)
++    return false;
++  const int64_t r = static_cast<int64_t>(fpsRate);
++  const int64_t s = static_cast<int64_t>(fpsScale);
++  const int64_t q = r / s;
++  const int64_t rem = r % s;
++  return (q < 30) || (q == 30 && rem == 0);
++}
++
++CMediaCodecKeyframeGap::Options CMediaCodecKeyframeGap::LoadOptions(const std::string& path)
++{
++  Options opt;
++  if (path.empty())
++    return opt;
++
++  FILE* fp = std::fopen(path.c_str(), "rb");
++  if (!fp)
++    return opt;
++
++  std::string content;
++  char chunk[1024];
++  while (const size_t n = std::fread(chunk, 1, sizeof(chunk), fp))
++    content.append(chunk, n);
++  std::fclose(fp);
++
++  std::istringstream in(content);
++  std::string line;
++  while (std::getline(in, line))
++  {
++    const size_t hash = line.find('#');
++    if (hash != std::string::npos)
++      line.erase(hash);
++    line = Trim(line);
++    if (line.empty())
++      continue;
++
++    const size_t eq = line.find('=');
++    if (eq == std::string::npos)
++      continue;
++
++    const std::string key = ToLower(Trim(line.substr(0, eq)));
++    const std::string val = ToLower(Trim(line.substr(eq + 1)));
++
++    if (key == "gap_us" && !val.empty())
++    {
++      char* end = nullptr;
++      const long long parsed = std::strtoll(val.c_str(), &end, 10);
++      if (end != val.c_str() && *end == '\0')
++      {
++        if (parsed <= 0)
++          opt.gapUs = 0;
++        else if (parsed > MAX_GAP_US)
++          opt.gapUs = MAX_GAP_US;
++        else
++          opt.gapUs = static_cast<int64_t>(parsed);
++      }
++    }
++    else if (key == "guard")
++    {
++      if (val == "watch")
++        opt.guard = GuardMode::WATCH;
++      else if (val == "correct")
++        opt.guard = GuardMode::CORRECT;
++    }
++  }
++  return opt;
++}
++
++const char* CMediaCodecKeyframeGap::ModeName(const Options& opt)
++{
++  if (opt.gapUs == DEFAULT_GAP_US && opt.guard == GuardMode::WATCH)
++    return "A";
++  if (opt.gapUs == 0 && opt.guard == GuardMode::CORRECT)
++    return "B";
++  if (opt.gapUs == 0 && opt.guard == GuardMode::WATCH)
++    return "C";
++  return "custom";
++}
++
++const char* CMediaCodecKeyframeGap::GuardName(GuardMode guard)
++{
++  return guard == GuardMode::CORRECT ? "correct" : "watch";
++}
++
++const char* CMediaCodecKeyframeGap::OutputClassName(OutputClass cls)
++{
++  switch (cls)
++  {
++    case OutputClass::NORMAL:
++      return "normal";
++    case OutputClass::NEAR:
++      return "near";
++    case OutputClass::INVENTED:
++      return "invented";
++    case OutputClass::LOST_COVERAGE:
++      return "lost";
++  }
++  return "unknown";
++}
++
++CMediaCodecKeyframeGap::PacketNalInfo CMediaCodecKeyframeGap::InspectPacketNal(CodecKind codec,
++                                                                               const uint8_t* data,
++                                                                               size_t size,
++                                                                               uint8_t lengthSize)
++{
++  PacketNalInfo info;
++  if (!data || size == 0 || codec == CodecKind::OTHER)
++    return info;
++
++  if (lengthSize >= 1 && lengthSize <= 4)
++  {
++    size_t pos = 0;
++    size_t parsed = 0;
++    bool valid = true;
++    while (pos < size)
++    {
++      if (pos + lengthSize > size)
++      {
++        valid = false;
++        break;
++      }
++      uint32_t nalLen = 0;
++      for (uint8_t j = 0; j < lengthSize; ++j)
++        nalLen = (nalLen << 8) | data[pos + j];
++      pos += lengthSize;
++      if (nalLen == 0 || nalLen > size - pos)
++      {
++        valid = false;
++        break;
++      }
++      ClassifySingleNal(codec, data[pos], info);
++      pos += nalLen;
++      ++parsed;
++    }
++    if (valid && parsed > 0)
++      return info;
++    // Fallback to Annex-B scan if packet is already Annex-B formatted.
++    info = PacketNalInfo{};
++  }
++
++  ScanAnnexBNals(codec, data, size, info);
++  return info;
++}
++
++int64_t CMediaCodecKeyframeGap::NowMonoNs()
++{
++  struct timespec ts{};
++  clock_gettime(CLOCK_MONOTONIC, &ts);
++  return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + static_cast<int64_t>(ts.tv_nsec);
++}
++
++std::string CMediaCodecKeyframeGap::NowUtcIso()
++{
++  const std::time_t now = std::time(nullptr);
++  std::tm utc{};
++  gmtime_r(&now, &utc);
++  char buf[80];
++  std::snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02dZ", utc.tm_year + 1900,
++                utc.tm_mon + 1, utc.tm_mday, utc.tm_hour, utc.tm_min, utc.tm_sec);
++  return std::string(buf);
++}
++
++std::string CMediaCodecKeyframeGap::GenerateSessionId()
++{
++  static std::atomic<uint64_t> counter{0};
++  const uint64_t seq = ++counter;
++  return NowUtcCompact() + "-" + std::to_string(seq);
++}
++
++bool CMediaCodecKeyframeGap::AppendPlaybackSummary(const std::string& path,
++                                                   const std::string& line,
++                                                   size_t maxFileBytes)
++{
++  if (path.empty())
++    return false;
++
++  if (maxFileBytes > 0)
++  {
++    struct stat st{};
++    if (::stat(path.c_str(), &st) == 0 && static_cast<size_t>(st.st_size) >= maxFileBytes)
++    {
++      const std::string stamp = NowUtcCompact();
++      std::string rotated = path + "." + stamp;
++      struct stat rst{};
++      for (int suffix = 1; ::stat(rotated.c_str(), &rst) == 0 && suffix < 1000; ++suffix)
++        rotated = path + "." + stamp + "-" + std::to_string(suffix);
++      if (::stat(rotated.c_str(), &rst) == 0)
++        return false;
++      if (::rename(path.c_str(), rotated.c_str()) != 0)
++        return false;
++    }
++  }
++
++  FILE* fp = std::fopen(path.c_str(), "ab");
++  if (!fp)
++    return false;
++  const bool ok =
++      (std::fwrite(line.data(), 1, line.size(), fp) == line.size()) && (std::fputc('\n', fp) == '\n');
++  const bool flushed = (std::fflush(fp) == 0);
++  const int fd = ::fileno(fp);
++  const bool synced = (fd >= 0) ? (::fsync(fd) == 0) : false;
++  const bool closed = (std::fclose(fp) == 0);
++  return ok && flushed && synced && closed;
++}
++
++void CMediaCodecKeyframeGap::ApplyGate()
++{
++  if (!m_renderSurface)
++  {
++    m_watchActive = false;
++    m_gapActive = false;
++    m_effectiveGapUs = 0;
++    m_gateReason = "no_surface";
++    return;
++  }
++  if (m_mime != "video/hevc")
++  {
++    m_watchActive = false;
++    m_gapActive = false;
++    m_effectiveGapUs = 0;
++    m_gateReason = "non_hevc";
++    return;
++  }
++  if (!StartsWith(m_decoderName, "OMX.MTK.VIDEO.DECODER.HEVC"))
++  {
++    m_watchActive = false;
++    m_gapActive = false;
++    m_effectiveGapUs = 0;
++    m_gateReason = "non_mtk_decoder";
++    return;
++  }
++
++  m_watchActive = true;
++  if (m_options.gapUs <= 0)
++  {
++    m_gapActive = false;
++    m_effectiveGapUs = 0;
++    m_gateReason = "gap_disabled_config";
++  }
++  else if (m_fpsRate <= 0 || m_fpsScale <= 0)
++  {
++    m_gapActive = false;
++    m_effectiveGapUs = 0;
++    m_gateReason = "unknown_fps";
++  }
++  else if (!IsRateAtMost30Fps(m_fpsRate, m_fpsScale))
++  {
++    m_gapActive = false;
++    m_effectiveGapUs = 0;
++    m_gateReason = "high_fps";
++  }
++  else
++  {
++    m_gapActive = true;
++    m_effectiveGapUs = m_options.gapUs;
++    m_gateReason = "active";
++  }
++}
++
++void CMediaCodecKeyframeGap::Configure(const Options& opt,
++                                       const std::string& decoderName,
++                                       const std::string& mime,
++                                       bool renderSurface,
++                                       int fpsRate,
++                                       int fpsScale,
++                                       bool isDolbyVision,
++                                       int width,
++                                       int height,
++                                       const std::string& sessionId)
++{
++  m_sessionId = sessionId.empty() ? GenerateSessionId() : SanitizeToken(sessionId);
++  m_decoderName = decoderName;
++  m_mime = mime;
++  m_renderSurface = renderSurface;
++  m_isDolbyVision = isDolbyVision;
++  m_width = width;
++  m_height = height;
++  m_fpsRate = fpsRate;
++  m_fpsScale = fpsScale;
++  m_options = opt;
++
++  m_epoch = 1;
++  m_inputSeq = 0;
++  m_outputSeq = 0;
++  m_stats = Stats{};
++  m_hasOpenEvent = false;
++  m_openEvent = WatchEvent{};
++  m_openEventLastPts = 0;
++  ClearEpochState();
++  ApplyGate();
++}
++
++void CMediaCodecKeyframeGap::UpdateStreamInfo(int fpsRate, int fpsScale, int width, int height)
++{
++  m_fpsRate = fpsRate;
++  m_fpsScale = fpsScale;
++  m_width = width;
++  m_height = height;
++  ApplyGate();
++}
++
++void CMediaCodecKeyframeGap::ClearEpochState()
++{
++  m_hasLastInput = false;
++  m_lastInputNs = 0;
++  m_holdingKeyframe = false;
++  m_firstDeferNs = 0;
++  m_curHoldDeferrals = 0;
++  m_lastKeyframe = ContextualKeyframeInfo{};
++  m_queuedPts.clear();
++  m_epochHasEvictedUnmatched = false;
++  m_epochEvictedMinPts = 0;
++  m_epochEvictedMaxPts = 0;
++  m_epochUnmatchedInvalidInputs = 0;
++  m_hasPrevOut = false;
++  m_prevOutPts = 0;
++}
++
++void CMediaCodecKeyframeGap::CancelPendingHold(const char* reason,
++                                               int64_t nowNs,
++                                               HoldCancelDebugRecord* cancelOut)
++{
++  if (!m_holdingKeyframe)
++    return;
++
++  const int64_t cancelTs = (nowNs > 0) ? nowNs : NowMonoNs();
++  const int64_t elapsed = (cancelTs >= m_firstDeferNs) ? (cancelTs - m_firstDeferNs) : 0;
++  if (cancelOut)
++  {
++    cancelOut->active = true;
++    cancelOut->epoch = m_epoch;
++    cancelOut->reason = reason ? reason : "unknown";
++    cancelOut->firstDeferNs = m_firstDeferNs;
++    cancelOut->cancelNs = cancelTs;
++    cancelOut->elapsedNs = elapsed;
++    cancelOut->deferrals = m_curHoldDeferrals;
++  }
++  m_holdingKeyframe = false;
++  m_firstDeferNs = 0;
++  m_curHoldDeferrals = 0;
++  ++m_stats.cancelledHolds;
++}
++
++bool CMediaCodecKeyframeGap::ShouldHoldKeyframe(bool isKeyframe,
++                                                int64_t nowNs,
++                                                HoldCancelDebugRecord* cancelOut)
++{
++  if (!isKeyframe)
++  {
++    CancelPendingHold("non_keyframe", nowNs, cancelOut);
++    return false;
++  }
++  if (!m_gapActive || m_effectiveGapUs <= 0 || !m_hasLastInput)
++  {
++    CancelPendingHold("gate_disabled", nowNs, cancelOut);
++    return false;
++  }
++
++  const int64_t elapsedNs = nowNs - m_lastInputNs;
++  if (elapsedNs < 0)
++  {
++    // Match r9/SPEC clock-rollback bypass: never hold on negative elapsed time.
++    CancelPendingHold("clock_rollback", nowNs, cancelOut);
++    return false;
++  }
++  if (elapsedNs < m_effectiveGapUs * 1000LL)
++  {
++    if (!m_holdingKeyframe)
++    {
++      m_holdingKeyframe = true;
++      m_firstDeferNs = nowNs;
++      m_curHoldDeferrals = 0;
++      ++m_stats.keyframesHeld;
++    }
++    ++m_curHoldDeferrals;
++    ++m_stats.deferrals;
++    return true;
++  }
++  return false;
++}
++
++CMediaCodecKeyframeGap::QueueDebugRecord CMediaCodecKeyframeGap::OnPictureInputQueued(
++    int64_t enterNs,
++    int64_t returnNs,
++    int64_t ptsUs,
++    bool hasPts,
++    bool isKeyframe,
++    uint8_t nalType)
++{
++  QueueDebugRecord rec;
++  if (!m_watchActive)
++    return rec;
++
++  const uint64_t seq = ++m_inputSeq;
++  ++m_stats.inputs;
++
++  const int64_t prevReturnNs = m_hasLastInput ? m_lastInputNs : -1;
++  const int64_t gapEnterNs = m_hasLastInput ? (enterNs - m_lastInputNs) : -1;
++  const int64_t gapReturnNs = m_hasLastInput ? (returnNs - m_lastInputNs) : -1;
++  const int64_t firstDeferNs = m_holdingKeyframe ? m_firstDeferNs : 0;
++  const int64_t holdNs = (m_holdingKeyframe && enterNs >= m_firstDeferNs)
++                             ? (enterNs - m_firstDeferNs)
++                             : 0;
++  const int64_t deferrals = m_holdingKeyframe ? m_curHoldDeferrals : 0;
++
++  if (isKeyframe)
++  {
++    ++m_stats.keyframes;
++    if (m_hasLastInput)
++    {
++      if (m_stats.minGapEnterNs < 0 || gapEnterNs < m_stats.minGapEnterNs)
++        m_stats.minGapEnterNs = gapEnterNs;
++      if (m_stats.minGapReturnNs < 0 || gapReturnNs < m_stats.minGapReturnNs)
++        m_stats.minGapReturnNs = gapReturnNs;
++    }
++    if (holdNs > m_stats.maxHoldNs)
++      m_stats.maxHoldNs = holdNs;
++
++    m_lastKeyframe.valid = true;
++    m_lastKeyframe.hasPts = hasPts;
++    m_lastKeyframe.ptsUs = ptsUs;
++    m_lastKeyframe.gapEnterNs = gapEnterNs;
++    m_lastKeyframe.gapReturnNs = gapReturnNs;
++    m_lastKeyframe.holdDurationNs = holdNs;
++  }
++
++  m_lastInputNs = returnNs;
++  m_hasLastInput = true;
++  m_holdingKeyframe = false;
++  m_firstDeferNs = 0;
++  m_curHoldDeferrals = 0;
++
++  if (hasPts)
++  {
++    if (m_queuedPts.size() >= MAX_WATCH_LEDGER)
++    {
++      const QueuedEntry& evicted = m_queuedPts.front();
++      if (!evicted.matched)
++      {
++        ++m_stats.ledgerEvictions;
++        if (!m_epochHasEvictedUnmatched)
++        {
++          m_epochHasEvictedUnmatched = true;
++          m_epochEvictedMinPts = evicted.ptsUs;
++          m_epochEvictedMaxPts = evicted.ptsUs;
++        }
++        else
++        {
++          m_epochEvictedMinPts = std::min(m_epochEvictedMinPts, evicted.ptsUs);
++          m_epochEvictedMaxPts = std::max(m_epochEvictedMaxPts, evicted.ptsUs);
++        }
++      }
++      m_queuedPts.pop_front();
++    }
++    m_queuedPts.push_back(QueuedEntry{ptsUs, seq, false});
++  }
++  else
++  {
++    ++m_stats.invalidInputPts;
++    ++m_epochUnmatchedInvalidInputs;
++  }
++
++  rec.active = true;
++  rec.epoch = m_epoch;
++  rec.seq = seq;
++  rec.ptsUs = ptsUs;
++  rec.hasPts = hasPts;
++  rec.isKeyframe = isKeyframe;
++  rec.nalType = nalType;
++  rec.enterNs = enterNs;
++  rec.returnNs = returnNs;
++  rec.prevReturnNs = prevReturnNs;
++  rec.gapEnterNs = gapEnterNs;
++  rec.firstDeferNs = firstDeferNs;
++  rec.holdNs = holdNs;
++  rec.deferrals = deferrals;
++  return rec;
++}
++
++void CMediaCodecKeyframeGap::OnPictureInputFailed(int64_t nowNs,
++                                                  HoldCancelDebugRecord* cancelOut)
++{
++  if (!m_watchActive)
++    return;
++  ++m_stats.inputQueueFailures;
++  CancelPendingHold("queue_fail", nowNs, cancelOut);
++}
++
++std::optional<CMediaCodecKeyframeGap::WatchEvent> CMediaCodecKeyframeGap::CloseOpenEvent()
++{
++  if (!m_hasOpenEvent)
++    return std::nullopt;
++  WatchEvent finished = std::move(m_openEvent);
++  m_openEvent = WatchEvent{};
++  m_hasOpenEvent = false;
++  m_openEventLastPts = 0;
++  return finished;
++}
++
++CMediaCodecKeyframeGap::OutputResult CMediaCodecKeyframeGap::OnPictureOutput(int64_t rawPtsUs)
++{
++  OutputResult result;
++  if (!m_watchActive)
++    return result;
++
++  const uint64_t seq = ++m_outputSeq;
++  ++m_stats.outputs;
++
++  int64_t bestDiff = std::numeric_limits<int64_t>::max();
++  size_t bestIdx = m_queuedPts.size();
++  bool bestUnmatched = false;
++
++  for (size_t i = 0; i < m_queuedPts.size(); ++i)
++  {
++    const QueuedEntry& entry = m_queuedPts[i];
++    const int64_t d = std::llabs(entry.ptsUs - rawPtsUs);
++    const bool unmatched = !entry.matched;
++    if (d < bestDiff || (d == bestDiff && unmatched && !bestUnmatched))
++    {
++      bestDiff = d;
++      bestIdx = i;
++      bestUnmatched = unmatched;
++    }
++  }
++
++  OutputClass cls = OutputClass::NORMAL;
++  bool hasMatch = false;
++  int64_t matchedPtsUs = 0;
++
++  if (bestIdx < m_queuedPts.size() && bestDiff <= NORMAL_PTS_TOL_US)
++  {
++    cls = OutputClass::NORMAL;
++    hasMatch = true;
++    matchedPtsUs = m_queuedPts[bestIdx].ptsUs;
++    m_queuedPts[bestIdx].matched = true;
++  }
++  else if (bestIdx < m_queuedPts.size() && bestDiff <= INVENTED_PTS_TOL_US)
++  {
++    cls = OutputClass::NEAR;
++    hasMatch = true;
++    matchedPtsUs = m_queuedPts[bestIdx].ptsUs;
++    m_queuedPts[bestIdx].matched = true;
++    ++m_stats.near;
++  }
++  else
++  {
++    const bool inEvictedRange =
++        m_epochHasEvictedUnmatched && rawPtsUs >= (m_epochEvictedMinPts - INVENTED_PTS_TOL_US) &&
++        rawPtsUs <= (m_epochEvictedMaxPts + INVENTED_PTS_TOL_US);
++    if (inEvictedRange)
++    {
++      cls = OutputClass::LOST_COVERAGE;
++      ++m_stats.lostCoverage;
++    }
++    else if (m_epochUnmatchedInvalidInputs > 0)
++    {
++      cls = OutputClass::LOST_COVERAGE;
++      ++m_stats.lostCoverage;
++      --m_epochUnmatchedInvalidInputs;
++    }
++    else
++    {
++      cls = OutputClass::INVENTED;
++      ++m_stats.invented;
++    }
++  }
++
++  const bool isInvented = (cls == OutputClass::INVENTED);
++  const bool isDescending = m_hasPrevOut && (rawPtsUs < m_prevOutPts);
++  if (isDescending)
++    ++m_stats.descending;
++
++  if (isInvented || isDescending)
++  {
++    const bool continuesOpen =
++        m_hasOpenEvent && (std::llabs(rawPtsUs - m_openEventLastPts) < EVENT_GROUP_US);
++    if (continuesOpen)
++    {
++      if (m_openEvent.labels.size() < MAX_EVENT_LABELS)
++      {
++        m_openEvent.labels.push_back(rawPtsUs);
++        m_openEvent.invented.push_back(isInvented);
++        m_openEvent.descending.push_back(isDescending);
++      }
++      else
++      {
++        ++m_openEvent.truncatedLabels;
++      }
++      m_openEventLastPts = rawPtsUs;
++    }
++    else
++    {
++      result.closedEvent = CloseOpenEvent();
++      m_hasOpenEvent = true;
++      m_openEvent = WatchEvent{};
++      m_openEvent.eventNumber = ++m_stats.events;
++      m_openEvent.epoch = m_epoch;
++      m_openEvent.labels.push_back(rawPtsUs);
++      m_openEvent.invented.push_back(isInvented);
++      m_openEvent.descending.push_back(isDescending);
++      m_openEvent.hasPrevOut = m_hasPrevOut;
++      m_openEvent.prevOutPts = m_prevOutPts;
++      m_openEvent.ctxLastKf = m_lastKeyframe;
++      m_openEventLastPts = rawPtsUs;
++    }
++  }
++  else if (m_hasOpenEvent && (std::llabs(rawPtsUs - m_openEventLastPts) >= EVENT_GROUP_US))
++  {
++    result.closedEvent = CloseOpenEvent();
++  }
++
++  m_prevOutPts = rawPtsUs;
++  m_hasPrevOut = true;
++
++  result.dbg.active = true;
++  result.dbg.epoch = m_epoch;
++  result.dbg.seq = seq;
++  result.dbg.rawPtsUs = rawPtsUs;
++  result.dbg.cls = cls;
++  result.dbg.descending = isDescending;
++  result.dbg.hasMatch = hasMatch;
++  result.dbg.matchedPtsUs = matchedPtsUs;
++  result.dbg.diffUs = (bestIdx < m_queuedPts.size()) ? bestDiff : -1;
++  return result;
++}
++
++void CMediaCodecKeyframeGap::OnInvalidOutputPts()
++{
++  if (!m_watchActive)
++    return;
++  ++m_stats.invalidOutputPts;
++}
++
++std::optional<CMediaCodecKeyframeGap::WatchEvent> CMediaCodecKeyframeGap::Reset(
++    int64_t nowNs, HoldCancelDebugRecord* cancelOut)
++{
++  auto closed = CloseOpenEvent();
++  CancelPendingHold("reset", nowNs, cancelOut);
++  ++m_epoch;
++  ++m_stats.epochs;
++  ++m_stats.resets;
++  ClearEpochState();
++  return closed;
++}
++
++std::optional<CMediaCodecKeyframeGap::WatchEvent> CMediaCodecKeyframeGap::Finish(
++    int64_t nowNs, HoldCancelDebugRecord* cancelOut)
++{
++  CancelPendingHold("dispose", nowNs, cancelOut);
++  return CloseOpenEvent();
++}
++
++std::string CMediaCodecKeyframeGap::FormatOpenLine() const
++{
++  std::ostringstream os;
++  os << "mtk_gap open"
++     << " sid=" << SanitizeToken(m_sessionId)
++     << " decoder=" << SanitizeToken(m_decoderName)
++     << " mime=" << SanitizeToken(m_mime)
++     << " surface=" << (m_renderSurface ? 1 : 0)
++     << " dv=" << (m_isDolbyVision ? 1 : 0)
++     << " res=" << m_width << "x" << m_height
++     << " fps=" << m_fpsRate << "/" << m_fpsScale
++     << " mode=" << ModeName(m_options)
++     << " guard=" << GuardName(m_options.guard)
++     << " cfg_gap_us=" << m_options.gapUs
++     << " eff_gap_us=" << m_effectiveGapUs
++     << " gap_active=" << (m_gapActive ? 1 : 0)
++     << " watch_active=" << (m_watchActive ? 1 : 0)
++     << " gate_reason=" << m_gateReason;
++  return os.str();
++}
++
++std::string CMediaCodecKeyframeGap::FormatReconfigureLine() const
++{
++  std::ostringstream os;
++  os << "mtk_gap reconfigure"
++     << " sid=" << SanitizeToken(m_sessionId)
++     << " ep=" << m_epoch
++     << " res=" << m_width << "x" << m_height
++     << " fps=" << m_fpsRate << "/" << m_fpsScale
++     << " mode=" << ModeName(m_options)
++     << " eff_gap_us=" << m_effectiveGapUs
++     << " gap_active=" << (m_gapActive ? 1 : 0)
++     << " watch_active=" << (m_watchActive ? 1 : 0)
++     << " gate_reason=" << m_gateReason;
++  return os.str();
++}
++
++std::string CMediaCodecKeyframeGap::FormatEventLine(const WatchEvent& ev,
++                                                    int64_t dtsShiftUs) const
++{
++  std::ostringstream os;
++  os << "mtk_gap event"
++     << " sid=" << SanitizeToken(m_sessionId)
++     << " ep=" << ev.epoch
++     << " event=#" << ev.eventNumber
++     << " count=" << (ev.labels.size() + ev.truncatedLabels)
++     << " truncated=" << ev.truncatedLabels
++     << " labels=[";
++  for (size_t i = 0; i < ev.labels.size(); ++i)
++  {
++    if (i > 0)
++      os << ",";
++    os << FormatPtsSec(ev.labels[i], dtsShiftUs) << "(";
++    if (ev.invented[i] && ev.descending[i])
++      os << "inv+desc";
++    else if (ev.invented[i])
++      os << "inv";
++    else
++      os << "desc";
++    os << ")";
++  }
++  os << "] prev_out=";
++  if (ev.hasPrevOut)
++    os << FormatPtsSec(ev.prevOutPts, dtsShiftUs);
++  else
++    os << "none";
++
++  os << " ctx_last_kf_pts=";
++  if (ev.ctxLastKf.valid && ev.ctxLastKf.hasPts)
++    os << FormatPtsSec(ev.ctxLastKf.ptsUs, dtsShiftUs);
++  else
++    os << "none";
++
++  os << " ctx_last_kf_gap_enter_ms="
++     << (ev.ctxLastKf.valid ? FormatMs(ev.ctxLastKf.gapEnterNs) : "n/a")
++     << " ctx_last_kf_hold_ms="
++     << (ev.ctxLastKf.valid ? FormatMs(ev.ctxLastKf.holdDurationNs) : "n/a");
++  return os.str();
++}
++
++std::string CMediaCodecKeyframeGap::FormatDisposeLine(bool logFailed) const
++{
++  std::ostringstream os;
++  os << "mtk_gap dispose"
++     << " sid=" << SanitizeToken(m_sessionId)
++     << " decoder=" << SanitizeToken(m_decoderName)
++     << " mime=" << SanitizeToken(m_mime)
++     << " surface=" << (m_renderSurface ? 1 : 0)
++     << " mode=" << ModeName(m_options)
++     << " guard=" << GuardName(m_options.guard)
++     << " eff_gap_us=" << m_effectiveGapUs
++     << " gap_active=" << (m_gapActive ? 1 : 0)
++     << " watch_active=" << (m_watchActive ? 1 : 0)
++     << " gate_reason=" << m_gateReason
++     << " epochs=" << m_stats.epochs
++     << " resets=" << m_stats.resets
++     << " inputs=" << m_stats.inputs
++     << " outputs=" << m_stats.outputs
++     << " keyframes=" << m_stats.keyframes
++     << " held=" << m_stats.keyframesHeld
++     << " deferrals=" << m_stats.deferrals
++     << " cancelled_holds=" << m_stats.cancelledHolds
++     << " min_gap_enter_ms=" << FormatMs(m_stats.minGapEnterNs)
++     << " min_gap_return_ms=" << FormatMs(m_stats.minGapReturnNs)
++     << " max_hold_ms=" << FormatMs(m_stats.maxHoldNs)
++     << " events=" << m_stats.events
++     << " invented=" << m_stats.invented
++     << " descending=" << m_stats.descending
++     << " near=" << m_stats.near
++     << " lost_coverage=" << m_stats.lostCoverage
++     << " ledger_evictions=" << m_stats.ledgerEvictions
++     << " invalid_in_pts=" << m_stats.invalidInputPts
++     << " invalid_out_pts=" << m_stats.invalidOutputPts
++     << " input_fail=" << m_stats.inputQueueFailures
++     << " log_failed=" << (logFailed ? 1 : 0);
++  return os.str();
++}
++
++std::string CMediaCodecKeyframeGap::FormatSessionStartLine(const std::string& utcStartIso) const
++{
++  std::ostringstream os;
++  os << "kind=session_start"
++     << " sid=" << SanitizeToken(m_sessionId)
++     << " utc=" << utcStartIso
++     << " decoder=" << SanitizeToken(m_decoderName)
++     << " mime=" << SanitizeToken(m_mime)
++     << " surface=" << (m_renderSurface ? 1 : 0)
++     << " dv=" << (m_isDolbyVision ? 1 : 0)
++     << " res=" << m_width << "x" << m_height
++     << " fps=" << m_fpsRate << "/" << m_fpsScale
++     << " mode=" << ModeName(m_options)
++     << " guard=" << GuardName(m_options.guard)
++     << " cfg_gap_us=" << m_options.gapUs
++     << " eff_gap_us=" << m_effectiveGapUs
++     << " gap_active=" << (m_gapActive ? 1 : 0)
++     << " watch_active=" << (m_watchActive ? 1 : 0)
++     << " gate_reason=" << m_gateReason;
++  return os.str();
++}
++
++std::string CMediaCodecKeyframeGap::FormatSessionEndLine(const std::string& utcStartIso,
++                                                         const std::string& utcEndIso,
++                                                         int64_t durationSec,
++                                                         bool logFailed) const
++{
++  std::ostringstream os;
++  os << "kind=session_end"
++     << " sid=" << SanitizeToken(m_sessionId)
++     << " utc_start=" << utcStartIso
++     << " utc_end=" << utcEndIso
++     << " dur_s=" << durationSec
++     << " decoder=" << SanitizeToken(m_decoderName)
++     << " mime=" << SanitizeToken(m_mime)
++     << " surface=" << (m_renderSurface ? 1 : 0)
++     << " dv=" << (m_isDolbyVision ? 1 : 0)
++     << " res=" << m_width << "x" << m_height
++     << " fps=" << m_fpsRate << "/" << m_fpsScale
++     << " mode=" << ModeName(m_options)
++     << " guard=" << GuardName(m_options.guard)
++     << " eff_gap_us=" << m_effectiveGapUs
++     << " gap_active=" << (m_gapActive ? 1 : 0)
++     << " watch_active=" << (m_watchActive ? 1 : 0)
++     << " gate_reason=" << m_gateReason
++     << " epochs=" << m_stats.epochs
++     << " resets=" << m_stats.resets
++     << " inputs=" << m_stats.inputs
++     << " outputs=" << m_stats.outputs
++     << " keyframes=" << m_stats.keyframes
++     << " held=" << m_stats.keyframesHeld
++     << " deferrals=" << m_stats.deferrals
++     << " cancelled_holds=" << m_stats.cancelledHolds
++     << " min_gap_enter_ms=" << FormatMs(m_stats.minGapEnterNs)
++     << " min_gap_return_ms=" << FormatMs(m_stats.minGapReturnNs)
++     << " max_hold_ms=" << FormatMs(m_stats.maxHoldNs)
++     << " events=" << m_stats.events
++     << " invented=" << m_stats.invented
++     << " descending=" << m_stats.descending
++     << " near=" << m_stats.near
++     << " lost_coverage=" << m_stats.lostCoverage
++     << " ledger_evictions=" << m_stats.ledgerEvictions
++     << " invalid_in_pts=" << m_stats.invalidInputPts
++     << " invalid_out_pts=" << m_stats.invalidOutputPts
++     << " input_fail=" << m_stats.inputQueueFailures
++     << " log_failed=" << (logFailed ? 1 : 0);
++  return os.str();
++}
++
++std::string CMediaCodecKeyframeGap::FormatDebugEpochLine(const char* reason) const
++{
++  std::ostringstream os;
++  os << "mtk_gap_dbg ep"
++     << " sid=" << SanitizeToken(m_sessionId)
++     << " ep=" << m_epoch
++     << " reason=" << (reason ? reason : "unknown");
++  return os.str();
++}
++
++std::string CMediaCodecKeyframeGap::FormatDebugQueueLine(const QueueDebugRecord& rec) const
++{
++  std::ostringstream os;
++  os << "mtk_gap_dbg q"
++     << " sid=" << SanitizeToken(m_sessionId)
++     << " ep=" << rec.epoch
++     << " seq=" << rec.seq
++     << " pts=" << rec.ptsUs
++     << " has_pts=" << (rec.hasPts ? 1 : 0)
++     << " kf=" << (rec.isKeyframe ? 1 : 0)
++     << " nal=" << static_cast<unsigned>(rec.nalType)
++     << " enter_ns=" << rec.enterNs
++     << " ret_ns=" << rec.returnNs
++     << " prev_ret_ns=" << rec.prevReturnNs
++     << " gap_enter_ns=" << rec.gapEnterNs
++     << " first_defer_ns=" << rec.firstDeferNs
++     << " hold_ns=" << rec.holdNs
++     << " deferrals=" << rec.deferrals;
++  return os.str();
++}
++
++std::string CMediaCodecKeyframeGap::FormatDebugHoldCancelLine(
++    const HoldCancelDebugRecord& rec) const
++{
++  std::ostringstream os;
++  os << "mtk_gap_dbg kf_cancel"
++     << " sid=" << SanitizeToken(m_sessionId)
++     << " ep=" << rec.epoch
++     << " reason=" << (rec.reason ? rec.reason : "unknown")
++     << " first_defer_ns=" << rec.firstDeferNs
++     << " cancel_ns=" << rec.cancelNs
++     << " elapsed_ns=" << rec.elapsedNs
++     << " deferrals=" << rec.deferrals;
++  return os.str();
++}
++
++std::string CMediaCodecKeyframeGap::FormatDebugQueueFailLine(int64_t ptsUs, bool isKeyframe) const
++{
++  std::ostringstream os;
++  os << "mtk_gap_dbg qfail"
++     << " sid=" << SanitizeToken(m_sessionId)
++     << " ep=" << m_epoch
++     << " pts=" << ptsUs
++     << " kf=" << (isKeyframe ? 1 : 0);
++  return os.str();
++}
++
++std::string CMediaCodecKeyframeGap::FormatDebugOutputLine(const OutputDebugRecord& rec) const
++{
++  std::ostringstream os;
++  os << "mtk_gap_dbg out"
++     << " sid=" << SanitizeToken(m_sessionId)
++     << " ep=" << rec.epoch
++     << " seq=" << rec.seq
++     << " raw_pts=" << rec.rawPtsUs
++     << " cls=" << OutputClassName(rec.cls)
++     << " desc=" << (rec.descending ? 1 : 0)
++     << " match_pts=";
++  if (rec.hasMatch)
++    os << rec.matchedPtsUs;
++  else
++    os << "none";
++  os << " diff_us=" << rec.diffUs;
++  return os.str();
++}
++
++std::string CMediaCodecKeyframeGap::FormatDebugOutputInvalidLine() const
++{
++  std::ostringstream os;
++  os << "mtk_gap_dbg out_invalid"
++     << " sid=" << SanitizeToken(m_sessionId)
++     << " ep=" << m_epoch;
++  return os.str();
++}
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/MediaCodecKeyframeGap.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/MediaCodecKeyframeGap.h
+new file mode 100644
+index 0000000..8cf4c19
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/MediaCodecKeyframeGap.h
+@@ -0,0 +1,307 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <deque>
++#include <optional>
++#include <string>
++#include <vector>
++
++class CMediaCodecKeyframeGap
++{
++public:
++  static constexpr int64_t DEFAULT_GAP_US = 30000;
++  static constexpr int64_t MAX_GAP_US = 5000000;
++  static constexpr int64_t NORMAL_PTS_TOL_US = 2;
++  static constexpr int64_t INVENTED_PTS_TOL_US = 1000;
++  static constexpr int64_t EVENT_GROUP_US = 500000; // < 0.5 s apart = one event
++  static constexpr size_t MAX_WATCH_LEDGER = 512;
++  static constexpr size_t MAX_EVENT_LABELS = 64;
++  static constexpr size_t DEFAULT_MAX_LOG_BYTES = 1024 * 1024; // 1 MiB rotation threshold
++
++  enum class GuardMode
++  {
++    WATCH,
++    CORRECT,
++  };
++
++  struct Options
++  {
++    int64_t gapUs = DEFAULT_GAP_US;
++    GuardMode guard = GuardMode::WATCH;
++  };
++
++  enum class CodecKind
++  {
++    OTHER = 0,
++    HEVC = 1,
++    AVC = 2,
++  };
++
++  enum class OutputClass
++  {
++    NORMAL = 0,
++    NEAR = 1,
++    INVENTED = 2,
++    LOST_COVERAGE = 3,
++  };
++
++  struct PacketNalInfo
++  {
++    bool hasVcl = false;
++    bool isKeyframe = false;
++    uint8_t keyframeNalType = 0;
++  };
++
++  // Contextual snapshot of the most recently queued keyframe in the current epoch.
++  // Not causally matched to a delayed output event.
++  struct ContextualKeyframeInfo
++  {
++    bool valid = false;
++    bool hasPts = false;
++    int64_t ptsUs = 0;
++    int64_t gapEnterNs = -1;
++    int64_t gapReturnNs = -1;
++    int64_t holdDurationNs = 0;
++  };
++
++  struct WatchEvent
++  {
++    int64_t eventNumber = 0;
++    int64_t epoch = 0;
++    std::vector<int64_t> labels;
++    std::vector<bool> invented;
++    std::vector<bool> descending;
++    size_t truncatedLabels = 0;
++    bool hasPrevOut = false;
++    int64_t prevOutPts = 0;
++    ContextualKeyframeInfo ctxLastKf;
++  };
++
++  struct QueueDebugRecord
++  {
++    bool active = false;
++    int64_t epoch = 0;
++    uint64_t seq = 0;
++    int64_t ptsUs = 0;
++    bool hasPts = false;
++    bool isKeyframe = false;
++    uint8_t nalType = 0;
++    int64_t enterNs = 0;
++    int64_t returnNs = 0;
++    int64_t prevReturnNs = -1;
++    int64_t gapEnterNs = -1;
++    int64_t firstDeferNs = 0;
++    int64_t holdNs = 0;
++    int64_t deferrals = 0;
++  };
++
++  struct HoldCancelDebugRecord
++  {
++    bool active = false;
++    int64_t epoch = 0;
++    const char* reason = "none";
++    int64_t firstDeferNs = 0;
++    int64_t cancelNs = 0;
++    int64_t elapsedNs = 0;
++    int64_t deferrals = 0;
++  };
++
++  struct OutputDebugRecord
++  {
++    bool active = false;
++    int64_t epoch = 0;
++    uint64_t seq = 0;
++    int64_t rawPtsUs = 0;
++    OutputClass cls = OutputClass::NORMAL;
++    bool descending = false;
++    bool hasMatch = false;
++    int64_t matchedPtsUs = 0;
++    int64_t diffUs = -1;
++  };
++
++  struct OutputResult
++  {
++    std::optional<WatchEvent> closedEvent;
++    OutputDebugRecord dbg;
++  };
++
++  struct Stats
++  {
++    int64_t epochs = 1;
++    int64_t resets = 0;
++    int64_t inputs = 0;
++    int64_t outputs = 0;
++    int64_t keyframes = 0;
++    int64_t keyframesHeld = 0;
++    int64_t deferrals = 0;
++    int64_t cancelledHolds = 0;
++    int64_t minGapEnterNs = -1;
++    int64_t minGapReturnNs = -1;
++    int64_t maxHoldNs = 0;
++    int64_t events = 0;
++    int64_t invented = 0;
++    int64_t descending = 0;
++    int64_t near = 0;
++    int64_t lostCoverage = 0;
++    int64_t ledgerEvictions = 0;
++    int64_t invalidInputPts = 0;
++    int64_t invalidOutputPts = 0;
++    int64_t inputQueueFailures = 0;
++  };
++
++  static Options LoadOptions(const std::string& path);
++  static const char* ModeName(const Options& opt);
++  static const char* GuardName(GuardMode guard);
++  static const char* OutputClassName(OutputClass cls);
++  static bool IsRateAtMost30Fps(int fpsRate, int fpsScale);
++
++  // Read-only bitstream classifier (no mutation of packet or converter state).
++  // lengthSize in 1..4 inspects ISO/IEC 14496-15 length-prefixed NALs (hvcC/avcC);
++  // lengthSize == 0 scans Annex-B start codes (00 00 01 / 00 00 00 01).
++  static PacketNalInfo InspectPacketNal(CodecKind codec,
++                                        const uint8_t* data,
++                                        size_t size,
++                                        uint8_t lengthSize);
++
++  static int64_t NowMonoNs();
++  static std::string NowUtcIso();
++  static std::string GenerateSessionId();
++  static bool AppendPlaybackSummary(const std::string& path,
++                                    const std::string& line,
++                                    size_t maxFileBytes = DEFAULT_MAX_LOG_BYTES);
++
++  void Configure(const Options& opt,
++                 const std::string& decoderName,
++                 const std::string& mime,
++                 bool renderSurface,
++                 int fpsRate,
++                 int fpsScale,
++                 bool isDolbyVision,
++                 int width,
++                 int height,
++                 const std::string& sessionId = "");
++
++  void UpdateStreamInfo(int fpsRate, int fpsScale, int width, int height);
++
++  // Non-blocking keyframe gap decision (VideoPlayer thread, called before Convert).
++  // Preserves exact r9 edge semantics: negative elapsed time bypasses hold, and a non-keyframe
++  // arriving while a hold is pending cancels that hold cleanly.
++  bool ShouldHoldKeyframe(bool isKeyframe,
++                          int64_t nowNs,
++                          HoldCancelDebugRecord* cancelOut = nullptr);
++
++  // Called only after a successful non-EOS, non-config picture queueInputBuffer.
++  QueueDebugRecord OnPictureInputQueued(int64_t enterNs,
++                                        int64_t returnNs,
++                                        int64_t ptsUs,
++                                        bool hasPts,
++                                        bool isKeyframe,
++                                        uint8_t nalType = 0);
++
++  // Failed queueInputBuffer must NOT advance lastInputNs or alter the watch ledger.
++  void OnPictureInputFailed(int64_t nowNs = 0, HoldCancelDebugRecord* cancelOut = nullptr);
++
++  // Called for every non-EOS decoded output buffer BEFORE any drop or reorder guard.
++  OutputResult OnPictureOutput(int64_t rawPtsUs);
++
++  // Account for non-EOS output buffers with invalid/missing PTS.
++  void OnInvalidOutputPts();
++
++  // Called on codec Reset() / flush: flushes any open event and clears per-epoch state.
++  std::optional<WatchEvent> Reset(int64_t nowNs = 0, HoldCancelDebugRecord* cancelOut = nullptr);
++
++  // Called at Dispose(): flushes any open event before logging summary.
++  std::optional<WatchEvent> Finish(int64_t nowNs = 0, HoldCancelDebugRecord* cancelOut = nullptr);
++
++  const std::string& GetSessionId() const { return m_sessionId; }
++  const Options& GetOptions() const { return m_options; }
++  bool IsGapActive() const { return m_gapActive; }
++  bool IsWatchActive() const { return m_watchActive; }
++  int64_t GetEffectiveGapUs() const { return m_effectiveGapUs; }
++  int64_t GetEpoch() const { return m_epoch; }
++  const std::string& GetGateReason() const { return m_gateReason; }
++  const Stats& GetStats() const { return m_stats; }
++
++  std::string FormatOpenLine() const;
++  std::string FormatReconfigureLine() const;
++  std::string FormatEventLine(const WatchEvent& ev, int64_t dtsShiftUs = 0) const;
++  std::string FormatDisposeLine(bool logFailed = false) const;
++  std::string FormatSessionStartLine(const std::string& utcStartIso) const;
++  std::string FormatSessionEndLine(const std::string& utcStartIso,
++                                   const std::string& utcEndIso,
++                                   int64_t durationSec,
++                                   bool logFailed = false) const;
++
++  std::string FormatDebugEpochLine(const char* reason) const;
++  std::string FormatDebugQueueLine(const QueueDebugRecord& rec) const;
++  std::string FormatDebugHoldCancelLine(const HoldCancelDebugRecord& rec) const;
++  std::string FormatDebugQueueFailLine(int64_t ptsUs, bool isKeyframe) const;
++  std::string FormatDebugOutputLine(const OutputDebugRecord& rec) const;
++  std::string FormatDebugOutputInvalidLine() const;
++
++private:
++  struct QueuedEntry
++  {
++    int64_t ptsUs = 0;
++    uint64_t inputSeq = 0;
++    bool matched = false;
++  };
++
++  void ApplyGate();
++  std::optional<WatchEvent> CloseOpenEvent();
++  void ClearEpochState();
++  void CancelPendingHold(const char* reason, int64_t nowNs, HoldCancelDebugRecord* cancelOut);
++  static bool StartsWith(const std::string& s, const char* prefix);
++  static std::string SanitizeToken(const std::string& s);
++
++  std::string m_sessionId;
++  std::string m_decoderName;
++  std::string m_mime;
++  bool m_renderSurface = false;
++  bool m_isDolbyVision = false;
++  int m_width = 0;
++  int m_height = 0;
++  int m_fpsRate = 0;
++  int m_fpsScale = 0;
++
++  Options m_options;
++  bool m_watchActive = false;
++  bool m_gapActive = false;
++  int64_t m_effectiveGapUs = 0;
++  std::string m_gateReason = "unconfigured";
++
++  int64_t m_epoch = 1;
++  uint64_t m_inputSeq = 0;
++  uint64_t m_outputSeq = 0;
++
++  bool m_hasLastInput = false;
++  int64_t m_lastInputNs = 0;
++  bool m_holdingKeyframe = false;
++  int64_t m_firstDeferNs = 0;
++  int64_t m_curHoldDeferrals = 0;
++
++  ContextualKeyframeInfo m_lastKeyframe;
++  std::deque<QueuedEntry> m_queuedPts;
++  bool m_epochHasEvictedUnmatched = false;
++  int64_t m_epochEvictedMinPts = 0;
++  int64_t m_epochEvictedMaxPts = 0;
++  int64_t m_epochUnmatchedInvalidInputs = 0;
++
++  bool m_hasPrevOut = false;
++  int64_t m_prevOutPts = 0;
++
++  bool m_hasOpenEvent = false;
++  WatchEvent m_openEvent;
++  int64_t m_openEventLastPts = 0;
++
++  Stats m_stats;
++};
+diff --git a/xbmc/utils/BitstreamConverter.h b/xbmc/utils/BitstreamConverter.h
+index 6548eae..4207469 100644
+--- a/xbmc/utils/BitstreamConverter.h
++++ b/xbmc/utils/BitstreamConverter.h
+@@ -91,6 +91,10 @@ public:
+   bool              Open(enum AVCodecID codec, uint8_t *in_extradata, int in_extrasize, bool to_annexb);
+   void              Close(void);
+   bool NeedConvert(void) const { return m_convert_bitstream; }
++  uint8_t GetNalLengthSize(void) const
++  {
++    return m_convert_bitstream ? m_sps_pps_context.length_size : 0;
++  }
+   bool              Convert(uint8_t *pData, int iSize);
+   uint8_t*          GetConvertBuffer(void) const;
+   int               GetConvertSize() const;

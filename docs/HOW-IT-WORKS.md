@@ -69,32 +69,38 @@ At INFO level:
 - `put late pictures back before pts:…` — one per corrected event
 - `handing over held pts:… unchanged (…)` — a fallback or expiry
 
-DEBUG adds one line per hold and per restored frame.
+DEBUG adds one line per hold and per restored frame. (Note: on the tested Fire TV Stick 4K Max 2nd gen, Kodi debug logging writes to storage on the calling thread and can itself stall playback during slow storage windows; keep debug logging off for ordinary viewing.)
+
+## Prevention patch (under test): keyframe gap
+
+`patches/0002-MediaCodec-hold-MediaTek-HEVC-keyframes-for-30ms-gap.patch` (applied optionally on top of `0001` via `scripts/prepare-source.sh --with-gap`) takes a different approach: instead of correcting out-of-order outputs after the fact, it avoids the feeding-timing trigger that sets the fault off on the test device (see [FINDINGS.md](FINDINGS.md#december-2026-what-sets-the-fault-off)).
+
+`CMediaCodecKeyframeGap` is standalone C++ with no Kodi header dependencies:
+
+1. **Read-only NAL check before `Convert()`.** In `AddData()`, before `CBitstreamConverter::Convert()` can mutate SPS/PPS state, `InspectPacketNal()` checks whether the packet contains an HEVC IRAP NAL unit (BLA/IDR/CRA, types 16–21) in either length-prefixed (`hvcC`) or Annex-B framing.
+2. **Non-blocking 30 ms gap.** If the packet is a keyframe and less than 30 ms have elapsed (`CLOCK_MONOTONIC`) since the preceding successful picture `queueInputBuffer()` return, `AddData()` returns `false` without sleeping or releasing its input buffer. `VideoPlayer` keeps packet ownership, continues draining output, and offers the packet again on its next turn. Negative elapsed time bypasses the hold; a non-keyframe arrival, queue failure, `Reset()`, or `Dispose()` cancels any pending hold cleanly.
+3. **Gate.** The rule runs only for Surface rendering, `video/hevc`, decoder names starting with `OMX.MTK.VIDEO.DECODER.HEVC`, and exact rational frame rate `<= 30` fps. Above 30 fps or when the frame rate is unknown, the gap rule is disabled with an explicit `gate_reason` while the watch stays on.
+4. **Observation-only watch by default.** In default config A (`gap_us=30000`, `guard=watch`), `CMediaCodecOutputReorder` is off and `CMediaCodecKeyframeGap` inspects every raw pre-guard output timestamp against a bounded 512-entry per-epoch input ledger, counting invented (`> 1000 µs` from any queued input) and intra-epoch descending outputs without correcting them so any miss stays visible. Setting `gap_us=0` and `guard=correct` in `special://profile/mtkgap.conf` restores the unchanged `0001` reorder guard.
+
+Configuration, durable session summaries (`special://profile/mtkgap-playbacks.log`), and debug-only offline recount records are documented in [KEYFRAME-GAP.md](KEYFRAME-GAP.md).
 
 ## What the tests prove, and what they do not
 
-**`tests/run-tests.sh` (57 checks):**
+**`tests/run-tests.sh`:**
 
-- **Captured runs:** two decoder sequences replayed through a fake codec that uses the real `Apply()`. Expected results:
-  - the two filmed events come out in filmed order with their buffers;
-  - every substituted label gets back exactly the missing timestamp;
-  - frames leave in presentation order, each exactly once;
-  - nothing changes outside the events;
-  - no false hold in about 5,300 frames.
-- **Hand-written cases:**
-  - the pattern itself;
-  - a clean stream;
-  - flush, end of stream, drain and expiry;
-  - an unrelated far-away label;
-  - a near-repeat of D (+1/+2 µs);
-  - a too-large step, and a label past the next real frame;
-  - a long gap;
-  - too many missing frames;
-  - duplicate input timestamps;
-  - a frame without a timestamp (order `A D X E`);
-  - a dropped late frame.
+- **Reorder guard (57 checks):**
+  - **Captured runs:** two decoder sequences replayed through a fake codec that uses the real `Apply()`:
+    - the two filmed events come out in filmed order with their buffers;
+    - every substituted label gets back exactly the missing timestamp;
+    - frames leave in presentation order, each exactly once;
+    - nothing changes outside the events;
+    - no false hold in about 5,300 frames.
+  - **Hand-written cases:** the pattern itself, clean stream, flush/EOS/drain/expiry, far-away label, near-repeat (+1/+2 µs), step/bound/gap/missing-count limits, duplicate input timestamps, frame without a timestamp (`A D X E`), and dropped late frame.
+- **Keyframe-gap & watch (when patch 0002 is applied; 152 checks + offline debug recount):**
+  - Config parsing, exact rational `<= 30` fps boundary and conservative `unknown_fps` bypass, `Reconfigure()` gating, non-blocking hold/deferral/entry-gap/hold-duration accounting, backwards-clock bypass, cancellation on non-keyframe/queue-fail/reset/dispose, HEVC/AVC NAL classification, duplicate PTS, epoch-reset seek safety, 512-entry overflow -> `LOST_COVERAGE`, invalid PTS accounting, 200,000-frame (~2.3 h) boundedness, 64-label event cap, and 1 MiB log rotation.
+  - All five shifted hardware fixtures replayed through the production watcher (`timing-run.txt`, `filmed-run.txt`, `gap-control-1.txt`, `gap-control-2.txt`, `gap-treatment-1.txt`) and cross-checked with `tests/recount_gap1_debug.py` (bounded online mirror + unbounded full-history-per-epoch ledger).
 
-**`tests/run-controls.py`:** the behaviour before the fix, 13 deliberate breaks, and a fixture cut before the first filmed event. Each must make the tests fail.
+**`tests/run-controls.py`:** the behaviour before the reorder workaround, 13 deliberate reorder breaks, a fixture cut before the first filmed event, and (when patch 0002 is applied) 11 deliberate keyframe-gap/watch mutations plus 15 whole-log, session-boundary, chronology, cancellation, overflow-ambiguity, and missing-record recount controls. Each must make the tests or validator fail.
 
 **Not covered:**
 
