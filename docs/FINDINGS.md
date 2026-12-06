@@ -2,7 +2,7 @@
 
 A Kodi maintainer asked on [issue #29675](https://github.com/xbmc/xbmc/issues/29675) whether Kodi sets up or drives the decoder wrongly, since ExoPlayer does not show the problem. This page sums up what we tested to answer that, and where we stopped.
 
-**Short answer:** the specific setup and buffer-handling differences we tested did not explain the fault. One change in how Kodi polls the decoder reduced recorded timestamp-anomaly events from 22 to 11 in a randomized comparison, but did not eliminate them. The reorder workaround in `patches/` removed the visible bounce in tested viewing; neither approach is established as universally correct.
+**Short answer:** in our November tests, the specific setup and buffer-handling differences we tested did not explain the fault, and non-blocking polling reduced timestamp-anomaly events from 22 to 11 in a randomized comparison without eliminating them. In December 2026 we found what sets the fault off on the test device: queueing a keyframe within about 20 ms of the preceding input. Holding keyframes back for a 30 ms gap removed the timestamp signature in a 16-pass randomized comparison (see [December 2026: what sets the fault off](#december-2026-what-sets-the-fault-off) below). That prevention patch (`patches/0002-*`) is **under test**; why the decoder misbehaves is still unknown, and neither patch is established as universally correct.
 
 ## Setup
 
@@ -62,4 +62,58 @@ That change is in [`experimental/`](../experimental/). It is **not** part of the
 
 ## Where we left it
 
-The reorder workaround stays the recommendation. The polling change is published so others can try it or build on it. Whether combining both helps with anything the workaround alone gets wrong is an open question we did not test.
+At the end of the November work, the reorder workaround stayed the recommendation and the polling change was published in `experimental/` so others could try or build on it.
+
+## December 2026: what sets the fault off
+
+**Short answer:** on the test device the fault appears only when Kodi queues a keyframe to the decoder within about 20 ms of the previous input. Kodi's feeding does that at most keyframes; Media3's almost never does. Holding a keyframe back until 30 ms after the previous input removed the timestamp signature in a randomized comparison. The patch is in `patches/0002-*`; it is **under test**, not a finished fix, and why the decoder misbehaves is still unknown.
+
+### Where the gap comes from
+
+- **Kodi** feeds on demand. `GetPicture()` waits up to 10 ms for a decoded picture; when none comes, it asks for the next input. The last pictures before a keyframe produce no output yet (the decoder holds them for reordering), so the wait runs out and the keyframe is queued 11–13 ms behind the previous input.
+- **Media3** fills the decoder's input ahead and never waits. Its keyframes land 30 ms or more behind the previous input almost every time.
+- The asynchronous MediaCodec path in Kodi master (PR #30666) keeps the same feeding rule. Our test of that path still showed the fault.
+
+### The old traces, read again
+
+Gap = time from the previous `queueInputBuffer` to the keyframe's. An event = an output label that was never queued, within one frame before a keyframe.
+
+| | runs | keyframes | events | events at a gap of 30 ms or more |
+|---|---|---|---|---|
+| Kodi, every arm of the November comparison | 79 | 6,867 | 167 | 0 of 3,080 keyframes |
+| Media3, every arm | 37 | 2,220 | 0 | 0 of 2,198 keyframes |
+
+- The largest gap at any event was 18.8 ms. The rate peaks at 11–15 ms (7–10% of such keyframes) and is about 2% below 9 ms.
+- This explains the November results. Media3 made shallow stayed clean because its keyframes still came 31 ms or more behind (one exception in 540). Polling without waiting halved the share of closely queued keyframes, not the risk at each one. Queue depth is not the variable.
+- These traces were explored after the fact, and events cluster within runs. They show an association, which the experiment below tested.
+
+### The experiment
+
+One change in a tracing build of Kodi 21.3: a keyframe offered less than 30 ms after the previous queued input is refused, and VideoPlayer offers it again. Nothing is reordered, no timestamp is changed, no decoded picture is held. Sixteen three-minute passes of the same scene, eight with the rule and eight without, in random order within blocks; all sixteen valid.
+
+| | without the rule | with the rule |
+|---|---|---|
+| events | 20, in 8 of 8 passes | 0, in 0 of 8 passes |
+| keyframe gap, shortest / median | 4.8 / 18.9 ms | 32.0 / 51.5 ms |
+| renderer drops per pass | 4–6 | 4–5 |
+| lead of releases over the display time, shortest / median | 32.9 / 58.2 ms | 34.0 / 58.2 ms |
+
+- Exact one-sided randomization test within blocks: p = 1/1296.
+- About two thirds of keyframes were held. 19 ms of hold was needed in the median; 39 ms was observed (103 ms at most), because the refused keyframe waits for VideoPlayer's next turn.
+
+### The patch as tested since
+
+`patches/0002-*` carries that rule and a watch that counts every decoder event without correcting anything, so a miss stays visible.
+
+- **Device checks:** with the rule on, every completed pass logged zero events; with it off, the same build logged 6 and 8. Pause, seek, stop and resume worked in both settings.
+- **Viewing:** 133,787 decoded frames in two completed sessions of ordinary viewing, zero events, longest hold 99 ms; the viewer saw no bounce and heard no audio problem (state of 6 December 2026).
+- **A caution about debug logging:** two debug-level passes stalled and re-synced. Kodi writes each debug line to storage on the thread that logs it; when the stick's storage was slow, every line cost the video thread 33–50 ms and audio starved. The same slow windows appeared with the rule off. At normal logging these lines do not exist. Debug logs from this device can disturb the playback they describe.
+
+### Limits
+
+- One device (Fire TV Stick 4K Max, 2nd gen), one firmware. The controlled runs used one 23.976 fps HDR10 HEVC title.
+- Timestamp evidence and one person's viewing. Audio sync was not measured. A keyframe can be fed up to about 100 ms later than Kodi would have fed it; no cost showed in drops or release timing.
+- The rule is off above 30 fps and when the frame rate is unknown. Nothing was tested there.
+- 30 ms is the tested value; the traces put the edge near 20 ms. It was not tuned.
+- Kodi 21.3 only. Not ported to master.
+- We know what sets the fault off, not why the decoder then emits its pending pictures in the wrong order. The variant reported on the 1st-gen device in issue #29675 is untested.
