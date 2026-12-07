@@ -109,11 +109,33 @@ One change in a tracing build of Kodi 21.3: a keyframe offered less than 30 ms a
 - **Viewing:** 133,787 decoded frames in two completed sessions of ordinary viewing, zero events, longest hold 99 ms; the user reported no bounce or audio problem. These are aggregate session counters from logs collected 6 December 2026 at 13:55 UTC, not an independent per-frame recount. One session without a closing summary is excluded.
 - **A caution about debug logging:** two debug-level passes stalled and re-synced. Kodi writes debug lines synchronously on the calling thread. The stalled runs had repeated 33–50 ms intervals around logging sites while measured decoder calls stayed fast, consistent with logging-related playback disturbance. Shorter slow windows also appeared with the rule off, without reproducing audio starvation. These logs do not directly measure storage-write latency or establish why those windows occurred. Debug logs can disturb the playback they describe; keep debug logging off for ordinary viewing.
 
+### Kodi master
+
+The same 30 ms keyframe-gap rule was ported to Kodi `master` (asynchronous `MediaCodec` callback path) as a 30-line change in `DVDVideoCodecAndroidMediaCodec.{h,cpp}` using `DemuxPacket::m_keyFrame` directly—no bitstream parsing, no blocking sleep, and no changes to timestamps or decoded pictures. It activates only for Surface HEVC on `OMX.MTK.VIDEO.DECODER.HEVC` (prefix match, which also matches the `.secure` variant, though DRM playback was not tested) at known positive frame rates up to 30 fps, and resets its timing state in `Open()` and `Reset()`.
+
+All master results below come from a separately instrumented lab build on the same Fire TV Stick 4K Max (2nd gen), 2160p HDR10 HEVC at 23.976 fps with AC3 passthrough:
+
+- **Keyframe flag equivalence:** On the 3-minute test scene (4,361 video packets), container `AV_PKT_FLAG_KEY` matched HEVC IRAP NAL units on 192 of 192 packet identities (zero missing or extra), and Kodi master's live `DemuxPacket::m_keyFrame` matched the same 192 identities on device. Demuxers or containers that do not provide accurate keyframe flags (such as `DVDDemuxClient` or mistagged streams) are not covered.
+- **Randomized 16-run comparison (normal logging):** Run on the revision that differed from the final 30-line patch only by three redundant reset lines in `Dispose()`.
+
+| | without the rule (8 runs) | with the rule (8 runs) |
+|---|---|---|
+| decoded outputs | 38,020 | 38,009 |
+| timestamp events | 62 (4–13 per run) | 0 |
+| dropped / skipped frames (end screen) | 0 / 5 | 0 / 3 |
+| audio corrections / audio-stall messages | 7 / 0 | 5 / 0 |
+| longest keyframe hold per run | — | 88.28–102.76 ms |
+
+- **Per-frame debug recounts:** Four separate debug-logging captures (two off, two on) were independently recounted from per-frame logs and agreed with the session counters on all 192 keyframe identities. As on 21.3, verbose debug logging disturbed playback (one rule-on debug run dropped 97 frames with 5 late-skip decisions; one rule-off debug run logged 3 late-skip decisions) and is not clean playback-cost evidence.
+- **Final 30-line revision check:** A matched normal-logging scene pair on the final 30-line revision recorded 0 events across 4,793 outputs with the rule on (122 keyframes held, minimum keyframe input spacing 31.75 ms, longest hold 92.29 ms, 0 drops, 0 skips) versus 6 events across 4,753 outputs with the rule off (0 drops, 4 skips). These are session-level counters rather than a new debug per-frame recount.
+- **Lifecycle and gate exclusions:** Pause/resume, four seeks, switching to a second title, and saved-position resume completed in both modes without audio-stall messages (on the final revision: 0 events across three sessions with the rule on, 1 event in the scene session with the rule off; on the preceding revision's lifecycle pairs, all 7 post-reset first inputs stayed unheld in both modes). Hardware Surface playback of 24 fps H.264 and 60 fps HEVC confirmed the rule stayed off with zero keyframes held.
+- **Long seek-time holds and startup flush timeouts:** Holds up to 333–336 ms (preceding revision) and 378.54 ms (final revision) appeared during seek/lifecycle runs. Timeline and player-code inspection of the 333 ms hold showed a 324 ms wait in output/render-buffer scheduling with only two refusals rather than a retry loop; 30 ms is a minimum input spacing, not an upper cap on hold time, and we have not shown that every long hold is harmless. Renderer-flush timeouts also appeared in both modes on the final revision (3 on, 1 off), all occurring 0.89–0.96 s after `Opening stream` at playback start before the first input was queued.
+
 ### Limits
 
-- One device (Fire TV Stick 4K Max, 2nd gen), one firmware. The controlled runs used one 23.976 fps HDR10 HEVC title.
-- Timestamp evidence and one person's viewing. Audio sync was not measured. Observed holds reached 99 ms in ordinary viewing, 103 ms in the randomized experiment, and about 240 ms in one later debug pass. There is no hard 100 ms cap: retry scheduling can extend the hold. These are not measurements of added end-to-end A/V delay. The randomized experiment had equal total renderer drops in both arms; that does not establish zero cost in general.
-- The rule is off above 30 fps and when the frame rate is unknown. Nothing was tested there.
+- One device (Fire TV Stick 4K Max, 2nd gen), one firmware. Controlled runs on both 21.3 and `master` used one 23.976 fps HDR10 HEVC title.
+- Timestamp evidence and limited viewing. Physical A/V sync has not yet been measured; decoder counters and audio-clock corrections do not prove unchanged lip sync. Observed holds reached about 100 ms in steady playback (99 ms viewing, 103 ms in 21.3/master scene runs), about 240 ms in a 21.3 debug pass, and up to 379 ms once during a master seek/lifecycle test. There is no hard cap on hold duration: retry scheduling can extend a hold. Equal drop counts do not establish zero playback cost in general.
+- Multi-hour viewing on the final 30-line `master` revision and a filmed physical A/V sync measurement are pending.
+- The rule is off above 30 fps and when the frame rate is unknown (tested as excluded on 60 fps HEVC and 24 fps H.264; unknown frame rate and DRM `.secure` playback were not runtime-tested).
 - 30 ms is the tested value; the traces put the edge near 20 ms. It was not tuned.
-- Kodi 21.3 only. Not ported to master.
 - We know what sets the fault off, not why the decoder then emits its pending pictures in the wrong order. The variant reported on the 1st-gen device in issue #29675 is untested.
