@@ -1,6 +1,6 @@
 # kodi-mtk-hevc-workaround
 
-An **unofficial** set of patches for Kodi 21.3 on Android, addressing a MediaTek HEVC decoder that sometimes shows a few frames out of order just before a keyframe (a short back-and-forth jerk). Alongside the original output-reordering workaround (`patches/0001-*`), a **keyframe-gap prevention patch (`patches/0002-*`) that avoids the feeding-timing trigger is now under test**; see [docs/FINDINGS.md](docs/FINDINGS.md#december-2026-what-sets-the-fault-off) and [docs/KEYFRAME-GAP.md](docs/KEYFRAME-GAP.md).
+An **unofficial** set of patches for Kodi 21.3 on Android, addressing a MediaTek HEVC decoder that sometimes shows a few frames out of order just before a keyframe (a short back-and-forth jerk). Alongside the original output-reordering workaround (`patches/0001-*`), a **keyframe-gap prevention patch (`patches/0002-*`) that avoids the feeding-timing trigger is now under test**; see [docs/FINDINGS.md](docs/FINDINGS.md#december-2026-what-sets-the-fault-off) and [docs/KEYFRAME-GAP.md](docs/KEYFRAME-GAP.md). The 30 ms keyframe-gap rule has also been ported to Kodi `master` and proposed upstream in Draft PR [xbmc/xbmc#31122](https://github.com/xbmc/xbmc/pull/31122) (see [docs/FINDINGS.md](docs/FINDINGS.md#kodi-master)).
 
 This is not part of Kodi, it is not endorsed by Team Kodi, and why the decoder misbehaves is still unknown. `patches/0001-*` corrects the decoder's output after the fact; `patches/0002-*` avoids the observed trigger by holding keyframes back for a 30 ms gap (under test).
 
