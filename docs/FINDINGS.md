@@ -111,6 +111,8 @@ One change in a tracing build of Kodi 21.3: a keyframe offered less than 30 ms a
 
 ### Kodi master
 
+**December 9 update:** Longer alternating playback, filmed A/V-sync comparisons and final voluntary viewing are now complete. The results support a large reduction, not elimination: residual events and session-dependent feeding remain. See [detailed hardware testing](TESTING.md) for the separate capture results, methods and limitations. The short-run results below are retained as historical measurements.
+
 The same 30 ms keyframe-gap rule was ported to Kodi `master` (asynchronous `MediaCodec` callback path) as a 30-line change in `DVDVideoCodecAndroidMediaCodec.{h,cpp}` using `DemuxPacket::m_keyFrame` directly—no bitstream parsing, no blocking sleep, and no changes to timestamps or decoded pictures. It activates only for Surface HEVC on `OMX.MTK.VIDEO.DECODER.HEVC` (prefix match, which also matches the `.secure` variant, though DRM playback was not tested) at known positive frame rates up to 30 fps, and resets its timing state in `Open()` and `Reset()`.
 
 Master results below come from separately instrumented lab builds on the same Fire TV Stick 4K Max (2nd gen). The scene comparisons used 2160p HDR10 HEVC at 23.976 fps with AC3 passthrough; lifecycle checks also used a 1080p second title, and the exclusion checks used H.264 and 60 fps HEVC:
@@ -134,8 +136,8 @@ Master results below come from separately instrumented lab builds on the same Fi
 ### Limits
 
 - One device (Fire TV Stick 4K Max, 2nd gen), one firmware. Controlled runs on both 21.3 and `master` used one 23.976 fps HDR10 HEVC title.
-- Timestamp evidence and limited viewing. Physical A/V sync has not yet been measured; decoder counters and audio-clock corrections do not prove unchanged lip sync. Observed holds reached about 100 ms in steady playback (99 ms viewing, 103 ms in 21.3/master scene runs), about 240 ms in a 21.3 debug pass, and up to 379 ms once during a master seek/lifecycle test. There is no hard cap on hold duration: retry scheduling can extend a hold. Equal drop counts do not establish zero playback cost in general.
-- Multi-hour viewing on the final 30-line `master` revision and a filmed physical A/V sync measurement are pending.
+- Timestamp evidence and limited viewing. Two filmed alternating A/V-sync comparisons found no repeatable switching-related shift within their scope; longer holds and other audio routes were not covered. Earlier steady scene/viewing holds reached about 100 ms; longer master playback reached 216.50 ms, a 21.3 debug pass about 240 ms, and a master seek/lifecycle test 379 ms. There is no hard cap on hold duration: retry scheduling can extend a hold. Pause-inclusive wall-clock durations are a separate quantity. Equal drop counts do not establish zero playback cost in general.
+- Longer alternating captures and final voluntary viewing on instrumented builds over the final 30-line `master` revision are complete. Residual anomalies remain; see [TESTING.md](TESTING.md).
 - The rule is off above 30 fps and when the frame rate is unknown (tested as excluded on 60 fps HEVC and 24 fps H.264; unknown frame rate and DRM `.secure` playback were not runtime-tested).
 - 30 ms is the tested value; the traces put the edge near 20 ms. It was not tuned.
-- We know what sets the fault off, not why the decoder then emits its pending pictures in the wrong order. The variant reported on the 1st-gen device in issue #29675 is untested.
+- Short input gaps are associated with the frequent anomaly pattern, but later residual events at longer gaps show this is not a universal necessary condition. The decoder’s internal mechanism and the variant reported on the 1st-gen device in issue #29675 remain untested or unresolved.
